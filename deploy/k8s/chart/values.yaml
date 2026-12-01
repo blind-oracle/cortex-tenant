@@ -50,12 +50,23 @@ config:
   # -- Where to listen for incoming write requests from Prometheus
   # (env: `CT_LISTEN`)
   listen: 0.0.0.0:8080
-  # -- Profiling API, leave empty to disable
+  # -- Profiling API (pprof), leave empty to disable.
+  # Don't expose it outside of the cluster: it reveals internals and profiling is expensive.
   # (env: `CT_LISTEN_PPROF`)
-  listen_pprof: 0.0.0.0:7008
+  listen_pprof: ""
   # -- Where to send the modified requests (Cortex)
   # (env: `CT_TARGET`)
   target: http://cortex-distributor.cortex.svc:8080/api/v1/push
+  # -- Where to send the modified requests (Loki), leave empty if not used
+  # (env: `CT_TARGET_LOKI`)
+  target_loki: ""
+  # -- Address where metrics are available. The port must match `serviceMonitor.targetPort`
+  # (env: `CT_LISTEN_METRICS_ADDRESS`)
+  listen_metrics_address: 0.0.0.0:9090
+  # -- If true, then a label with the tenant's name will be added to the metrics.
+  # Mind the cardinality if tenants come from many different label values.
+  # (env: `CT_METRICS_INCLUDE_TENANT`)
+  metrics_include_tenant: false
   # -- Whether to enable querying for IPv6 records
   # (env: `CT_ENABLE_IPV6`)
   enable_ipv6: false
@@ -96,6 +107,10 @@ config:
   # If your `target` is a DNS name that resolves to several IPs then this will be a per-IP limit.
   # (env: `CT_MAX_CONNS_PER_HOST`)
   max_conns_per_host: 64
+  # -- Maximum size of a request body after decompression, in bytes.
+  # Larger requests are rejected with HTTP code 413. Protects against decompression bombs.
+  # (env: `CT_MAX_DECOMPRESSED_SIZE`)
+  max_decompressed_size: 104857600
   # -- If set this file is loaded as the CA Bundle for verifying TLS certificates sent by the upstream server.
   # This field is ignored if customCA is set.
   # (env: `CT_CA_BUNDLE_FILE`)
@@ -124,17 +139,19 @@ config:
     # -- Username
     # (env: `CT_AUTH_EGRESS_USERNAME`)
     username:
-    # -- Password
+    # -- Password. Stored in a Secret created by the chart, unless `existingSecret` is set
     # (env: `CT_AUTH_EGRESS_PASSWORD`)
     password:
-    # -- Secret should pass the `CT_AUTH_EGRESS_USERNAME` and `CT_AUTH_EGRESS_PASSWORD` env variables
+    # -- Secret should pass the `CT_AUTH_EGRESS_USERNAME` and `CT_AUTH_EGRESS_PASSWORD` env variables.
+    # If set, `username` and `password` are ignored.
     existingSecret:
 
   tenant:
     # -- Which label to look for the tenant information
     # (env: `CT_TENANT_LABEL`)
     label: tenant
-    # -- List of labels examined for tenant information. If set takes precedent over `label`
+    # -- List of labels examined for tenant information. If set takes precedent over `label`.
+    # The first label of the list that is present is used.
     # (env: `CT_TENANT_LABEL_LIST`)
     label_list: []
     # -- Optional hard-coded prefix with delimeter for all tenant values.
@@ -217,10 +234,20 @@ annotations: {}
 podAnnotations: {}
 
 # -- [Security Context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context)
-podSecurityContext: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
 
 # -- [Security Context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context)
-securityContext: {}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
 
 # -- [Priority Class](https://kubernetes.io/docs/concepts/configuration/pod-priority-preemption/#priorityclass)
 priorityClassName: ""

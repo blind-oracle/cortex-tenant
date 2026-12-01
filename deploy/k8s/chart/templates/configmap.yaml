@@ -6,47 +6,49 @@ metadata:
     {{- include "cortex-tenant.labels" . | nindent 4 }}
 data:
   cortex-tenant.yml: |-
-    listen: {{ .Values.config.listen }}
-    listen_pprof: {{ .Values.config.listen_pprof }}
-    target: {{ .Values.config.target }}
+    listen: {{ .Values.config.listen | quote }}
+    listen_pprof: {{ .Values.config.listen_pprof | quote }}
+    listen_metrics_address: {{ .Values.config.listen_metrics_address | quote }}
+    metrics_include_tenant: {{ .Values.config.metrics_include_tenant }}
+    target: {{ .Values.config.target | quote }}
+    target_loki: {{ .Values.config.target_loki | quote }}
     enable_ipv6: {{ .Values.config.enable_ipv6 }}
-    log_level: {{ .Values.config.log_level }}
+    log_level: {{ .Values.config.log_level | quote }}
     timeout: {{ .Values.config.timeout }}
+    idle_timeout: {{ .Values.config.idle_timeout }}
     timeout_shutdown: {{ .Values.config.timeout_shutdown }}
     concurrency: {{ .Values.config.concurrency }}
     metadata: {{ .Values.config.metadata }}
     log_response_errors: {{ .Values.config.log_response_errors }}
     max_connection_duration: {{ .Values.config.max_connection_duration }}
     max_conns_per_host: {{ .Values.config.max_conns_per_host }}
+    max_decompressed_size: {{ .Values.config.max_decompressed_size | int64 }}
     auth:
       egress:
         tls_config:
           {{- if .Values.customCA }}
           ca_bundle_file: /var/run/secrets/custom-ca/ca.crt
           {{- else }}
-          ca_bundle_file: {{ .Values.config.ca_bundle_file }}
+          ca_bundle_file: {{ .Values.config.ca_bundle_file | quote }}
           {{- end }}
-        {{- if .Values.config.auth.enabled }}
-        username: {{ .Values.config.auth.username }}
-        password: {{ .Values.config.auth.password }}
-        {{- end }}
+        {{- /* The credentials are passed as env vars from a Secret, see secret.yaml */}}
       {{- with .Values.config.tls }}
       {{- if .enabled }}
       ingress:
         tls_config:
-          cert_file: {{ .cert_file }}
-          key_file: {{ .key_file }}
+          cert_file: {{ .cert_file | quote }}
+          key_file: {{ .key_file | quote }}
       {{- end }}
       {{- end }}
     tenant:
-      label: {{ .Values.config.tenant.label }}
+      label: {{ .Values.config.tenant.label | quote }}
       {{- with .Values.config.tenant.label_list }}
       label_list:
         {{- . | toYaml | nindent 8 }}
       {{- end }}
-      prefix: {{ .Values.config.tenant.prefix }}
+      prefix: {{ .Values.config.tenant.prefix | quote }}
       prefix_prefer_source: {{ .Values.config.tenant.prefix_prefer_source }}
       label_remove: {{ .Values.config.tenant.label_remove }}
-      header: {{ .Values.config.tenant.header }}
-      default: {{ .Values.config.tenant.default }}
+      header: {{ .Values.config.tenant.header | quote }}
+      default: {{ .Values.config.tenant.default | quote }}
       accept_all: {{ .Values.config.tenant.accept_all }}

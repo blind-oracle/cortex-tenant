@@ -9,8 +9,8 @@ data:
   cortex-tenant.yml: |
     # Where to listen for incoming write requests from Prometheus
     listen: 0.0.0.0:8080
-    # Profiling API, remove to disable
-    listen_pprof: 0.0.0.0:7008
+    # Profiling API, disabled by default. Don't expose it outside of the cluster.
+    # listen_pprof: 127.0.0.1:7008
     # Where to send the modified requests (Cortex)
     target: http://cortex-distributor.cortex.svc:8080/api/v1/push
     # Log level

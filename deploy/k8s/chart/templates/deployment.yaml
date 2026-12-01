@@ -19,6 +19,7 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -40,14 +41,16 @@ spec:
           {{- if .Values.envs }}
           env:
             {{- range .Values.envs }}
-            - name: "{{ .name }}"
-              value: "{{ .value }}"
+            - name: {{ .name | quote }}
+              value: {{ .value | quote }}
             {{- end }}
           {{- end }}
-          {{- if and .Values.config.auth.enabled .Values.config.auth.existingSecret }}
+          {{- with .Values.config.auth }}
+          {{- if .enabled }}
           envFrom:
-          - secretRef:
-              name: {{ .Values.config.auth.existingSecret }}
+            - secretRef:
+                name: {{ .existingSecret | default (printf "%s-auth" (include "cortex-tenant.fullname" $)) }}
+          {{- end }}
           {{- end }}
           ports:
             - name: http
