@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -216,6 +217,22 @@ func Test_config_is_prefix_filled(t *testing.T) {
 	cfg, err := getConfig(testConfigWithValues)
 	assert.Nil(t, err)
 	assert.Equal(t, "foobar-", cfg.Tenant.Prefix)
+}
+
+// Tests that the default targets are valid, and that targets must be http(s) URLs
+func Test_config_targets(t *testing.T) {
+	cfg, err := configLoad("")
+	require.NoError(t, err)
+	assert.Equal(t, defaultTarget, cfg.Target)
+	assert.Equal(t, defaultTargetLoki, cfg.TargetLoki)
+
+	for _, c := range []string{"target: 127.0.0.1:9090\n", "target: ftp://cortex\n", "target_loki: http://\n"} {
+		path := filepath.Join(t.TempDir(), "config.yml")
+		require.NoError(t, os.WriteFile(path, []byte(c), 0o600))
+
+		_, err := configLoad(path)
+		assert.ErrorContains(t, err, "invalid target", c)
+	}
 }
 
 func Test_request_headers(t *testing.T) {

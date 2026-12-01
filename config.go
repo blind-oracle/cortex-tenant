@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"slices"
 	"time"
@@ -12,6 +13,11 @@ import (
 	"github.com/caarlos0/env/v11"
 	fhu "github.com/valyala/fasthttp/fasthttputil"
 	"go.yaml.in/yaml/v4"
+)
+
+const (
+	defaultTarget     = "http://127.0.0.1:9090/api/v1/push"
+	defaultTargetLoki = "http://127.0.0.1:3100/loki/api/v1/push"
 )
 
 type config struct {
@@ -83,62 +89,10 @@ func configLoad(file string) (*config, error) {
 		return nil, fmt.Errorf("unable to parse env vars: %w", err)
 	}
 
-	if cfg.Listen == "" {
-		cfg.Listen = "127.0.0.1:8081"
-	}
+	cfg.applyDefaults()
 
-	if cfg.ListenMetricsAddress == "" {
-		cfg.ListenMetricsAddress = "0.0.0.0:9090"
-	}
-
-	if cfg.LogLevel == "" {
-		cfg.LogLevel = "warn"
-	}
-
-	if cfg.Target == "" {
-		cfg.Target = "127.0.0.1:9090"
-	}
-
-	if cfg.TargetLoki == "" {
-		cfg.TargetLoki = "127.0.0.1:3100"
-	}
-
-	if cfg.Timeout == 0 {
-		cfg.Timeout = 10 * time.Second
-	}
-
-	if cfg.IdleTimeout == 0 {
-		cfg.IdleTimeout = 60 * time.Second
-	}
-
-	if cfg.Concurrency == 0 {
-		cfg.Concurrency = 512
-	}
-
-	if cfg.Tenant.Header == "" {
-		cfg.Tenant.Header = "X-Scope-OrgID"
-	}
-
-	if cfg.Tenant.Label == "" {
-		cfg.Tenant.Label = "__tenant__"
-	}
-
-	// Default to the Label if list is empty
-	if len(cfg.Tenant.LabelList) == 0 {
-		cfg.Tenant.LabelList = append(cfg.Tenant.LabelList, cfg.Tenant.Label)
-	} else {
-		// Reverse entries to always prefer last label in list when found
-		slices.Reverse(cfg.Tenant.LabelList)
-	}
-
-	if cfg.Auth.Egress.Username != "" {
-		if cfg.Auth.Egress.Password == "" {
-			return nil, errors.New("egress auth user specified, but the password is not")
-		}
-	}
-
-	if cfg.MaxConnsPerHost == 0 {
-		cfg.MaxConnsPerHost = 64
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil
@@ -154,6 +108,91 @@ func parseConfigYAML(y []byte, cfg *config) error {
 
 	if err := l.Load(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
+	}
+
+	return nil
+}
+
+func (c *config) applyDefaults() {
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:8081"
+	}
+
+	if c.ListenMetricsAddress == "" {
+		c.ListenMetricsAddress = "0.0.0.0:9090"
+	}
+
+	if c.LogLevel == "" {
+		c.LogLevel = "warn"
+	}
+
+	if c.Target == "" {
+		c.Target = defaultTarget
+	}
+
+	if c.TargetLoki == "" {
+		c.TargetLoki = defaultTargetLoki
+	}
+
+	if c.Timeout == 0 {
+		c.Timeout = 10 * time.Second
+	}
+
+	if c.IdleTimeout == 0 {
+		c.IdleTimeout = 60 * time.Second
+	}
+
+	if c.Concurrency == 0 {
+		c.Concurrency = 512
+	}
+
+	if c.MaxConnsPerHost == 0 {
+		c.MaxConnsPerHost = 64
+	}
+
+	if c.Tenant.Header == "" {
+		c.Tenant.Header = "X-Scope-OrgID"
+	}
+
+	if c.Tenant.Label == "" {
+		c.Tenant.Label = "__tenant__"
+	}
+
+	// Default to the Label if list is empty
+	if len(c.Tenant.LabelList) == 0 {
+		c.Tenant.LabelList = append(c.Tenant.LabelList, c.Tenant.Label)
+	} else {
+		// Reverse entries to always prefer last label in list when found
+		slices.Reverse(c.Tenant.LabelList)
+	}
+}
+
+func (c *config) validate() error {
+	if err := validateTargetURL("target", c.Target); err != nil {
+		return err
+	}
+
+	if err := validateTargetURL("target_loki", c.TargetLoki); err != nil {
+		return err
+	}
+
+	if c.Auth.Egress.Username != "" && c.Auth.Egress.Password == "" {
+		return errors.New("egress auth user specified, but the password is not")
+	}
+
+	return nil
+}
+
+// validateTargetURL checks that the target is an absolute http(s) URL.
+// The HTTP client can't send requests to a target without a scheme and a host.
+func validateTargetURL(name, target string) error {
+	u, err := url.Parse(target)
+	if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
+		err = errors.New("must be an http:// or https:// URL")
+	}
+
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", name, target, err)
 	}
 
 	return nil
