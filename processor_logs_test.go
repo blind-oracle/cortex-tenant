@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,6 +206,11 @@ func Test_handle_logs_bombs(t *testing.T) {
 
 	snappyBomb := append(binary.AppendUvarint(nil, 0xFFFFFFF0), 0, 1, 2, 3)
 	r = e.request(t, fh.MethodPost, "/loki/push", snappyBomb, lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code, r.body)
+
+	// The limit applies to uncompressed bodies too, so the encoding can't be used to bypass it
+	big := []byte(`{"streams": [], "padding": "` + strings.Repeat("a", 1024*1024) + `"}`)
+	r = e.request(t, fh.MethodPost, "/loki/push", big, "Content-Type", "application/json")
 	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code, r.body)
 
 	assert.Empty(t, e.up.requests())

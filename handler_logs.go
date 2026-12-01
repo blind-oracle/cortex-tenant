@@ -209,6 +209,7 @@ func (p *processor) decodeLokiPush(ctx *fh.RequestCtx) (*push.PushRequest, error
 
 // decodeLokiBody returns the decompressed request body and its content type.
 // Protobuf is always Snappy-compressed. JSON is not compressed unless Content-Encoding says so.
+// The size limit applies to the body after decompression, or as is if it isn't compressed.
 func (p *processor) decodeLokiBody(ctx *fh.RequestCtx) (body []byte, contentType string, err error) {
 	ct := ctx.Request.Header.Peek(fh.HeaderContentType)
 	if len(ct) == 0 {
@@ -221,8 +222,8 @@ func (p *processor) decodeLokiBody(ctx *fh.RequestCtx) (body []byte, contentType
 	case "":
 		if strings.HasPrefix(contentType, "application/x-protobuf") {
 			body, err = p.decodeSnappy(ctx.Request.Body())
-		} else {
-			body = ctx.Request.Body()
+		} else if body = ctx.Request.Body(); len(body) > p.maxDecompressedSize {
+			err = fmt.Errorf("%w: %d bytes, limit is %d", errBodyTooLarge, len(body), p.maxDecompressedSize)
 		}
 
 	case "snappy":
