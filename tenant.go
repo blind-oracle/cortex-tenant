@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/grafana/loki/pkg/push"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 )
@@ -60,6 +61,19 @@ func validateTenantID(id string) error {
 // (in configuration order) that is present in lbls with a non-empty value.
 // The index is -1 if none was found.
 func findTenantPromLabels(labelList []string, lbls []prompb.Label) (string, int) {
+	for _, name := range labelList {
+		for i, l := range lbls {
+			if l.Name == name && l.Value != "" {
+				return l.Value, i
+			}
+		}
+	}
+
+	return "", -1
+}
+
+// findTenantLokiLabels is the same as findTenantPromLabels, but for Loki labels.
+func findTenantLokiLabels(labelList []string, lbls []push.LabelAdapter) (string, int) {
 	for _, name := range labelList {
 		for i, l := range lbls {
 			if l.Name == name && l.Value != "" {

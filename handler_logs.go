@@ -56,6 +56,12 @@ var (
 	}
 )
 
+// tenantStream is a stream (or a part of its entries) that belongs to a tenant.
+type tenantStream struct {
+	tenant string
+	stream push.Stream
+}
+
 func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	metricStreamsBatchesReceivedBytes.Observe(float64(len(ctx.Request.Body())))
 	metricStreamsBatchesReceived.Inc()
@@ -66,7 +72,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 		return
 	}
 
-	if len(pushReq.Streams) == 0 || len(pushReq.Streams[0].Entries) == 0 {
+	if countEntries(pushReq) == 0 {
 		ctx.Error("error at least one valid stream is required for ingestion", fh.StatusUnprocessableEntity)
 		return
 	}
@@ -84,31 +90,45 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	p.respond(ctx, clientIP, reqID, results, streamsRequestMetrics)
 }
 
+func countEntries(req *push.PushRequest) (n int) {
+	for _, s := range req.Streams {
+		n += len(s.Entries)
+	}
+
+	return
+}
+
 // createPushRequests groups the streams by tenant. The returned map is keyed by
-// the final tenant ID (with the prefix), which is validated.
+// the final tenant ID (with the prefix), which is validated. Streams without entries are skipped.
 func (p *processor) createPushRequests(req *push.PushRequest, tenantPrefix string) (map[string]func() ([]byte, error), error) {
 	m := map[string]*push.PushRequest{}
 
 	for i := range req.Streams {
-		tenant, err := p.processStream(&req.Streams[i])
+		if len(req.Streams[i].Entries) == 0 {
+			continue
+		}
+
+		parts, err := p.processStream(&req.Streams[i])
 		if err != nil {
 			return nil, err
 		}
 
-		tenantID := tenantPrefix + tenant
+		for _, part := range parts {
+			tenantID := tenantPrefix + part.tenant
 
-		out, ok := m[tenantID]
-		if !ok {
-			if err := validateTenantID(tenantID); err != nil {
-				return nil, err
+			out, ok := m[tenantID]
+			if !ok {
+				if err := validateTenantID(tenantID); err != nil {
+					return nil, err
+				}
+
+				out = &push.PushRequest{}
+				m[tenantID] = out
 			}
 
-			out = &push.PushRequest{}
-			m[tenantID] = out
+			out.Streams = append(out.Streams, part.stream)
+			metricStreamsReceived.WithLabelValues(p.metricTenant(part.tenant)).Inc()
 		}
-
-		out.Streams = append(out.Streams, req.Streams[i])
-		metricStreamsReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 	}
 
 	// Marshal lazily so that errors are collected per tenant in send/dispatch
@@ -122,24 +142,52 @@ func (p *processor) createPushRequests(req *push.PushRequest, tenantPrefix strin
 	return resM, nil
 }
 
-// processStream returns the tenant of a stream from its labels.
-// The first label from the configured label list that is present wins.
-func (p *processor) processStream(s *push.Stream) (string, error) {
+// processStream finds the tenant(s) of a stream.
+//
+// The stream labels are checked first: if one of the configured labels is found there,
+// the whole stream belongs to that tenant. Otherwise the structured metadata of each entry
+// is checked, and the entries are split between tenants as needed. Entries without a tenant
+// go to the default tenant, if one is configured.
+func (p *processor) processStream(s *push.Stream) ([]tenantStream, error) {
 	lbls, err := p.promParser.ParseMetric(s.Labels)
 	if err != nil {
-		return "", fmt.Errorf("unable to parse stream labels: %w", err)
+		return nil, fmt.Errorf("unable to parse stream labels: %w", err)
 	}
 
 	if tenant := findTenantLabelSet(p.cfg.Tenant.LabelList, lbls); tenant != "" {
-		return tenant, nil
+		return []tenantStream{{tenant: tenant, stream: *s}}, nil
 	}
 
-	// Fallback to default tenant if configured
-	if p.cfg.Tenant.Default == "" {
-		return "", fmt.Errorf("label(s): {'%s'} not found in stream labels %s", strings.Join(p.cfg.Tenant.LabelList, "','"), s.Labels)
+	var parts []tenantStream
+	partIdx := map[string]int{}
+
+	for _, e := range s.Entries {
+		tenant, idx := findTenantLokiLabels(p.cfg.Tenant.LabelList, e.StructuredMetadata)
+		if idx < 0 {
+			if p.cfg.Tenant.Default == "" {
+				return nil, fmt.Errorf(
+					"label(s): {'%s'} not found in stream labels %s or structured metadata",
+					strings.Join(p.cfg.Tenant.LabelList, "','"), s.Labels,
+				)
+			}
+
+			tenant = p.cfg.Tenant.Default
+		}
+
+		i, ok := partIdx[tenant]
+		if !ok {
+			i = len(parts)
+			partIdx[tenant] = i
+			parts = append(parts, tenantStream{
+				tenant: tenant,
+				stream: push.Stream{Labels: s.Labels, Hash: s.Hash},
+			})
+		}
+
+		parts[i].stream.Entries = append(parts[i].stream.Entries, e)
 	}
 
-	return p.cfg.Tenant.Default, nil
+	return parts, nil
 }
 
 // decodeLokiPush decodes a Loki push request in protobuf or JSON format.

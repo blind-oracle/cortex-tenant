@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/grafana/loki/pkg/push"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
@@ -68,6 +69,14 @@ func Test_findTenant(t *testing.T) {
 
 	tenant, idx = findTenantPromLabels(list, prom[:1])
 	assert.Empty(t, tenant)
+	assert.Equal(t, -1, idx)
+
+	loki := []push.LabelAdapter{{Name: "second", Value: "2"}, {Name: "first", Value: ""}}
+	tenant, idx = findTenantLokiLabels(list, loki)
+	assert.Equal(t, "2", tenant)
+	assert.Equal(t, 0, idx)
+
+	_, idx = findTenantLokiLabels(list, nil)
 	assert.Equal(t, -1, idx)
 
 	assert.Equal(t, "3", findTenantLabelSet(list, labels.FromStrings("first", "3", "second", "2")))

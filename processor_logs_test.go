@@ -210,6 +210,79 @@ func Test_handle_logs_bombs(t *testing.T) {
 	assert.Empty(t, e.up.requests())
 }
 
+// Tests that streams without entries don't hide the entries of later streams
+func Test_handle_logs_emptyFirstStream(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	r := e.request(t, fh.MethodPost, "/loki/push", lokiPushBody(t,
+		lokiStream(`{__tenant__="a"}`),
+		lokiStream(`{__tenant__="b"}`, lokiEntry("x")),
+	), lokiProtoHeaders...)
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	assert.Len(t, reqs, 1)
+	assert.Contains(t, reqs, "b")
+}
+
+// Tests that the tenant is taken from the structured metadata when it isn't in the stream labels,
+// splitting the stream if its entries belong to different tenants
+func Test_processStream_structuredMetadata(t *testing.T) {
+	p := createProcessor(t, nil)
+
+	s := lokiStream(`{app="x"}`,
+		lokiEntry("1", "__tenant__", "a"),
+		lokiEntry("2", "__foo__", "b"),
+		lokiEntry("3"),
+		lokiEntry("4", "__tenant__", "a", "other", "y"),
+	)
+	s.Hash = 1234
+
+	parts, err := p.processStream(&s)
+	require.NoError(t, err)
+	require.Len(t, parts, 3)
+
+	lines := func(st push.Stream) (out []string) {
+		for _, e := range st.Entries {
+			out = append(out, e.Line)
+		}
+		return out
+	}
+
+	assert.Equal(t, "a", parts[0].tenant)
+	assert.Equal(t, []string{"1", "4"}, lines(parts[0].stream))
+	assert.Equal(t, "b", parts[1].tenant)
+	assert.Equal(t, []string{"2"}, lines(parts[1].stream))
+	assert.Equal(t, "default", parts[2].tenant)
+	assert.Equal(t, []string{"3"}, lines(parts[2].stream))
+
+	for _, part := range parts {
+		assert.Equal(t, s.Labels, part.stream.Labels)
+		assert.Equal(t, s.Hash, part.stream.Hash)
+	}
+
+	// Without a default tenant, an entry without a tenant is an error
+	p = createProcessor(t, func(cfg *config) {
+		cfg.Tenant.Default = ""
+	})
+
+	_, err = p.processStream(&s)
+	assert.ErrorContains(t, err, "not found")
+}
+
+// Tests that the stream labels are preferred over the structured metadata
+func Test_processStream_streamLabelsPreferred(t *testing.T) {
+	p := createProcessor(t, nil)
+
+	s := lokiStream(`{__tenant__="stream"}`, lokiEntry("1", "__tenant__", "sm"))
+
+	parts, err := p.processStream(&s)
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	assert.Equal(t, "stream", parts[0].tenant)
+	assert.Equal(t, s, parts[0].stream)
+}
+
 // Tests that the first label of the label list that is present wins
 func Test_processStream_labelListPrecedence(t *testing.T) {
 	p := createProcessor(t, func(cfg *config) {
@@ -217,23 +290,28 @@ func Test_processStream_labelListPrecedence(t *testing.T) {
 	})
 
 	s := lokiStream(`{other_tenant="b", tenant="a"}`, lokiEntry("1"))
-	tenant, err := p.processStream(&s)
+	parts, err := p.processStream(&s)
 	require.NoError(t, err)
-	assert.Equal(t, "a", tenant)
+	assert.Equal(t, "a", parts[0].tenant)
+
+	s = lokiStream(`{app="x"}`, lokiEntry("1", "other_tenant", "b", "tenant", "a"))
+	parts, err = p.processStream(&s)
+	require.NoError(t, err)
+	assert.Equal(t, "a", parts[0].tenant)
 }
 
 func Test_processStream(t *testing.T) {
 	p := createProcessor(t, nil)
 
 	s := lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("x"))
-	ten, err := p.processStream(&s)
+	parts, err := p.processStream(&s)
 	require.NoError(t, err)
-	assert.Equal(t, "foobaz", ten)
+	assert.Equal(t, "foobaz", parts[0].tenant)
 
 	s = lokiStream(`{app="myapp",__tenantXXX="foobaz"}`, lokiEntry("x", "__tenantXXX", "foobaz"))
-	ten, err = p.processStream(&s)
+	parts, err = p.processStream(&s)
 	require.NoError(t, err)
-	assert.Equal(t, "default", ten)
+	assert.Equal(t, "default", parts[0].tenant)
 
 	p = createProcessor(t, func(cfg *config) {
 		cfg.Tenant.Default = ""
