@@ -69,7 +69,7 @@ listen: 0.0.0.0:8080
 # env: CT_LISTEN_PPROF
 listen_pprof: 127.0.0.1:7008
 
-# Where to send the modified requests (Cortex/Mimir). Must be an http:// or https:// URL
+# Where to send the modified requests (Cortex/Mimir). Required. Must be an http:// or https:// URL
 # env: CT_TARGET
 target: http://127.0.0.1:9091/receive
 

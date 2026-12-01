@@ -97,7 +97,7 @@ func Test_configLoad_defaults(t *testing.T) {
 		assert.Equal(t, "127.0.0.1:8081", cfg.Listen)
 		assert.Empty(t, cfg.ListenPprof)
 		assert.Equal(t, "0.0.0.0:9090", cfg.ListenMetricsAddress)
-		assert.Equal(t, defaultTarget, cfg.Target)
+		assert.Equal(t, "http://cortex/push", cfg.Target)
 		assert.Equal(t, defaultTargetLoki, cfg.TargetLoki)
 		assert.Equal(t, "warn", cfg.LogLevel)
 		assert.Equal(t, 10*time.Second, cfg.Timeout)
@@ -110,22 +110,30 @@ func Test_configLoad_defaults(t *testing.T) {
 		assert.Equal(t, []string{"__tenant__"}, cfg.Tenant.LabelList)
 	}
 
-	t.Run("no file", func(t *testing.T) {
+	t.Run("only the target", func(t *testing.T) {
+		check(t, loadTestConfig(t, "target: http://cortex/push\n"))
+	})
+
+	t.Run("no file, target from env", func(t *testing.T) {
+		t.Setenv("CT_TARGET", "http://cortex/push")
+
 		cfg, err := configLoad("")
 		require.NoError(t, err)
 		check(t, cfg)
 	})
 
-	t.Run("empty file", func(t *testing.T) {
+	t.Run("empty file, target from env", func(t *testing.T) {
+		t.Setenv("CT_TARGET", "http://cortex/push")
 		check(t, loadTestConfig(t, ""))
 	})
 
-	t.Run("only comments", func(t *testing.T) {
+	t.Run("only comments, target from env", func(t *testing.T) {
+		t.Setenv("CT_TARGET", "http://cortex/push")
 		check(t, loadTestConfig(t, "# nothing here\n"))
 	})
 
 	t.Run("label is used for the list", func(t *testing.T) {
-		cfg := loadTestConfig(t, "tenant:\n  label: foo\n")
+		cfg := loadTestConfig(t, "target: http://cortex/push\ntenant:\n  label: foo\n")
 		assert.Equal(t, []string{"foo"}, cfg.Tenant.LabelList)
 	})
 }
@@ -169,6 +177,7 @@ func Test_configLoad_errors(t *testing.T) {
 		yaml string
 		err  string
 	}{
+		"no target":               {"log_level: info\n", "target must be set"},
 		"target without scheme":   {"target: 127.0.0.1:9090\n", "invalid target"},
 		"target with bad scheme":  {"target: ftp://cortex\n", "invalid target"},
 		"loki target no host":     {"target_loki: http://\n", "invalid target_loki"},
@@ -185,6 +194,11 @@ func Test_configLoad_errors(t *testing.T) {
 		"default too long w/ pfx": {"tenant:\n  prefix: pfx-\n  default: " + strings.Repeat("a", 148) + "\n", "too long"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			// Add the required target, unless that's what is tested
+			if name != "no target" && !strings.Contains(tc.yaml, "target:") {
+				tc.yaml = "target: http://cortex/push\n" + tc.yaml
+			}
+
 			_, err := configLoad(writeTempFile(t, "config.yml", []byte(tc.yaml)))
 			require.ErrorContains(t, err, tc.err)
 		})

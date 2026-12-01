@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	defaultTarget     = "http://127.0.0.1:9090/api/v1/push"
 	defaultTargetLoki = "http://127.0.0.1:3100/loki/api/v1/push"
 
 	// defaultMaxDecompressedSize matches the default max receive message size of Cortex/Mimir distributors.
@@ -135,10 +134,6 @@ func (c *config) applyDefaults() {
 		c.LogLevel = "warn"
 	}
 
-	if c.Target == "" {
-		c.Target = defaultTarget
-	}
-
 	if c.TargetLoki == "" {
 		c.TargetLoki = defaultTargetLoki
 	}
@@ -189,6 +184,11 @@ func (c *config) applyDefaults() {
 }
 
 func (c *config) validate() error {
+	// There's no sensible default: any local address could be this proxy itself
+	if c.Target == "" {
+		return errors.New("target must be set")
+	}
+
 	if err := validateTargetURL("target", c.Target); err != nil {
 		return err
 	}

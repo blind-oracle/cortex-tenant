@@ -26,6 +26,7 @@ import (
 
 // baseTestConfig is the config used by newTestEnv before applying the test's own changes.
 const baseTestConfig = `
+target: http://cortex/api/v1/push
 timeout: 1s
 metrics_include_tenant: true
 log_response_errors: true
