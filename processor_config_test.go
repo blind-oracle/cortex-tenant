@@ -327,6 +327,29 @@ func Test_TlsIncomplete(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Tests the routing of requests to the handlers
+func Test_Routing(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	for _, method := range []string{fh.MethodGet, fh.MethodPost, fh.MethodHead} {
+		r := e.request(t, method, "/alive", nil)
+		assert.Equal(t, fh.StatusOK, r.code, method)
+	}
+
+	for _, path := range []string{"/push", "/loki/push"} {
+		r := e.request(t, fh.MethodGet, path, nil)
+		assert.Equal(t, fh.StatusMethodNotAllowed, r.code, path)
+		assert.Equal(t, fh.MethodPost, r.allow, path)
+	}
+
+	for _, method := range []string{fh.MethodGet, fh.MethodPost} {
+		r := e.request(t, method, "/nope", []byte("x"))
+		assert.Equal(t, fh.StatusNotFound, r.code, method)
+	}
+
+	assert.Empty(t, e.up.requests())
+}
+
 // Tests that /alive reports 503 while shutting down
 func Test_AliveShuttingDown(t *testing.T) {
 	e := newTestEnv(t, func(cfg *config) {

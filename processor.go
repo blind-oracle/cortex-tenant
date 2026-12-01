@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -51,7 +50,7 @@ type processor struct {
 
 	maxDecompressedSize int
 
-	shuttingDown uint32
+	shuttingDown atomic.Bool
 
 	logger.Logger
 
@@ -166,30 +165,37 @@ func (p *processor) run() (err error) {
 }
 
 func (p *processor) handle(ctx *fh.RequestCtx) {
-	if bytes.Equal(ctx.Path(), []byte("/alive")) {
-		if atomic.LoadUint32(&p.shuttingDown) == 1 {
+	switch string(ctx.Path()) {
+	case "/alive":
+		if p.shuttingDown.Load() {
 			ctx.SetStatusCode(fh.StatusServiceUnavailable)
 		}
 
-		return
+	case "/push":
+		if requirePost(ctx) {
+			p.handleMetrics(ctx)
+		}
+
+	case "/loki/push":
+		if requirePost(ctx) {
+			p.handleLogs(ctx)
+		}
+
+	default:
+		ctx.Error("Not found", fh.StatusNotFound)
+	}
+}
+
+// requirePost responds with 405 and returns false if the request method isn't POST.
+func requirePost(ctx *fh.RequestCtx) bool {
+	if ctx.IsPost() {
+		return true
 	}
 
-	if !bytes.Equal(ctx.Request.Header.Method(), []byte("POST")) {
-		ctx.Error("Expecting POST", fh.StatusBadRequest)
-		return
-	}
-
-	if bytes.Equal(ctx.Path(), []byte("/push")) {
-		p.handleMetrics(ctx)
-		return
-	}
-
-	if bytes.Equal(ctx.Path(), []byte("/loki/push")) {
-		p.handleLogs(ctx)
-		return
-	}
-
-	ctx.SetStatusCode(fh.StatusNotFound)
+	// Error resets the response headers, so it must come first
+	ctx.Error("Expecting POST", fh.StatusMethodNotAllowed)
+	ctx.Response.Header.Set("Allow", fh.MethodPost)
+	return false
 }
 
 // tenantPrefix returns the prefix to add to tenant IDs for this request.
@@ -374,7 +380,7 @@ func (p *processor) respond(ctx *fh.RequestCtx, clientIP net.Addr, reqID uuid.UU
 
 func (p *processor) close() (err error) {
 	// Signal that we're shutting down
-	atomic.StoreUint32(&p.shuttingDown, 1)
+	p.shuttingDown.Store(true)
 	// Let healthcheck detect that we're offline
 	time.Sleep(p.cfg.TimeoutShutdown)
 	// Shutdown
