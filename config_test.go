@@ -81,6 +81,7 @@ func Test_configLoad_full(t *testing.T) {
 	assert.Equal(t, "/tls.key", cfg.Auth.Ingress.TlsConfig.KeyFile)
 
 	assert.Equal(t, "tenant", cfg.Tenant.Label)
+	assert.Equal(t, []string{"first", "second"}, cfg.Tenant.LabelList, "the order must be kept")
 	assert.Equal(t, "pfx-", cfg.Tenant.Prefix)
 	assert.True(t, cfg.Tenant.PrefixPreferSource)
 	assert.True(t, cfg.Tenant.LabelRemove)
@@ -139,6 +140,7 @@ func Test_configLoad_env(t *testing.T) {
 	t.Setenv("CT_AUTH_EGRESS_PASSWORD", "envpass")
 	t.Setenv("CT_TLS_CERT_FILE", "/env.crt")
 	t.Setenv("CT_TLS_KEY_FILE", "/env.key")
+	t.Setenv("CT_TENANT_LABEL_LIST", "a, b,,c")
 	t.Setenv("CT_TENANT_ACCEPT_ALL", "false")
 	t.Setenv("CT_TENANT_DEFAULT", "envdefault")
 
@@ -153,6 +155,7 @@ func Test_configLoad_env(t *testing.T) {
 	assert.Equal(t, "envpass", cfg.Auth.Egress.Password)
 	assert.Equal(t, "/env.crt", cfg.Auth.Ingress.TlsConfig.CertFile)
 	assert.Equal(t, "/env.key", cfg.Auth.Ingress.TlsConfig.KeyFile)
+	assert.Equal(t, []string{"a", "b", "c"}, cfg.Tenant.LabelList)
 	assert.False(t, cfg.Tenant.AcceptAll)
 	assert.Equal(t, "envdefault", cfg.Tenant.Default)
 

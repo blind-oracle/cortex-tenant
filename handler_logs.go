@@ -10,7 +10,6 @@ import (
 	"github.com/grafana/loki/pkg/push"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/prometheus/model/labels"
 	fh "github.com/valyala/fasthttp"
 )
 
@@ -117,6 +116,26 @@ func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]fu
 	return resM, nil
 }
 
+// processStream returns the tenant of a stream from its labels.
+// The first label from the configured label list that is present wins.
+func (p *processor) processStream(s *push.Stream) (string, error) {
+	lbls, err := p.promParser.ParseMetric(s.Labels)
+	if err != nil {
+		return "", fmt.Errorf("unable to parse stream labels: %w", err)
+	}
+
+	if tenant := findTenantLabelSet(p.cfg.Tenant.LabelList, lbls); tenant != "" {
+		return tenant, nil
+	}
+
+	// Fallback to default tenant if configured
+	if p.cfg.Tenant.Default == "" {
+		return "", fmt.Errorf("label(s): {'%s'} not found in stream labels %s", strings.Join(p.cfg.Tenant.LabelList, "','"), s.Labels)
+	}
+
+	return p.cfg.Tenant.Default, nil
+}
+
 // decodeLokiPush decodes a Loki push request in protobuf or JSON format.
 func (p *processor) decodeLokiPush(ctx *fh.RequestCtx) (*push.PushRequest, error) {
 	body, contentType, err := p.decodeLokiBody(ctx)
@@ -194,49 +213,4 @@ func (p *processor) unmarshalLokiPushJSON(b []byte) (*push.PushRequest, error) {
 	}
 
 	return req, nil
-}
-
-func (p *processor) processStream(s *push.Stream) (tenant string, err error) {
-	lbls, err := p.streamLabels(s)
-	if err != nil {
-		return "", err
-	}
-	tenant = findMatchingLabelValue(lbls, p.cfg.Tenant.LabelList)
-	if tenant != "" {
-		return
-	}
-
-	// Fallback to default tenant if configured
-	if p.cfg.Tenant.Default == "" {
-		return "", fmt.Errorf("label(s): {'%s'} not found, actual values: %v", strings.Join(p.cfg.Tenant.LabelList, "','"), lbls)
-	}
-
-	return p.cfg.Tenant.Default, nil
-}
-
-func findMatchingLabelValue(lbls []push.LabelAdapter, configuredLabels []string) string {
-	for _, l := range lbls {
-		for _, configuredLabel := range configuredLabels {
-			if l.Name == configuredLabel {
-				return l.Value
-			}
-		}
-	}
-	return ""
-}
-
-func (p *processor) streamLabels(s *push.Stream) ([]push.LabelAdapter, error) {
-	// Parse labels in prometheus format {foo="bar", baz="bax"}
-	lbls, err := p.promParser.ParseMetric(s.Labels)
-	if err != nil {
-		return nil, fmt.Errorf("unable to parse stream labels: %w", err)
-	}
-	result := make([]push.LabelAdapter, 0, lbls.Len())
-	lbls.Range(func(l labels.Label) {
-		result = append(result, push.LabelAdapter{
-			Name:  l.Name,
-			Value: l.Value,
-		})
-	})
-	return result, nil
 }

@@ -183,6 +183,34 @@ func Test_handle_labelRemove(t *testing.T) {
 	assert.Equal(t, []prompb.Sample{{Value: 1, Timestamp: 1000}}, wr.Timeseries[0].Samples)
 }
 
+// Tests that the first label of the label list that is present wins,
+// regardless of the order of the labels in the timeseries
+func Test_processTimeseries_labelListPrecedence(t *testing.T) {
+	p := createProcessor(t, func(cfg *config) {
+		cfg.Tenant.LabelList = []string{"tenant", "other_tenant"}
+		cfg.Tenant.LabelRemove = true
+	})
+
+	// Labels are sorted, so other_tenant comes before tenant
+	ts := series("other_tenant", "b", "tenant", "a", "zzz", "1")
+	tenant, err := p.processTimeseries(&ts)
+	require.NoError(t, err)
+	assert.Equal(t, "a", tenant)
+	assert.Equal(t, []string{"other_tenant", "zzz"}, labelNames(ts))
+
+	// Falls back to the next label
+	ts = series("other_tenant", "b", "zzz", "1")
+	tenant, err = p.processTimeseries(&ts)
+	require.NoError(t, err)
+	assert.Equal(t, "b", tenant)
+
+	// Empty values are ignored
+	ts = series("other_tenant", "b", "tenant", "")
+	tenant, err = p.processTimeseries(&ts)
+	require.NoError(t, err)
+	assert.Equal(t, "b", tenant)
+}
+
 func Test_processTimeseries(t *testing.T) {
 	p := createProcessor(t, func(cfg *config) {
 		cfg.Tenant.LabelRemove = true
@@ -440,34 +468,4 @@ func FuzzUnmarshalPromWrite(f *testing.F) {
 		// Whatever decodes must also be processable without panicking
 		_, _ = p.createWriteRequests(wr)
 	})
-}
-
-func TestRemoveOrdered(t *testing.T) {
-	l := []prompb.Label{
-		{
-			Name:  "aaa",
-			Value: "bbb",
-		},
-	}
-
-	l = removeOrdered(l, 0)
-	require.Equal(t, []prompb.Label{}, l)
-
-	l = []prompb.Label{
-		{
-			Name:  "aaa",
-			Value: "bbb",
-		},
-		{
-			Name:  "ccc",
-			Value: "ddd",
-		},
-	}
-	l = removeOrdered(l, 0)
-	require.Equal(t, []prompb.Label{
-		{
-			Name:  "ccc",
-			Value: "ddd",
-		},
-	}, l)
 }

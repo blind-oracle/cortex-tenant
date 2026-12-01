@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/golang/snappy"
@@ -153,24 +154,15 @@ func (p *processor) marshalPromWrite(wr *prompb.WriteRequest) ([]byte, error) {
 	return snappy.Encode(nil, b), nil
 }
 
-func removeOrdered(slice []prompb.Label, s int) []prompb.Label {
-	return append(slice[:s], slice[s+1:]...)
-}
+// processTimeseries returns the tenant of the timeseries and removes the tenant label if configured.
+// The first label from the configured label list that is present wins.
+//
+// When removing the label, the labels slice is modified in place, so it must not be shared
+// with anything that is used afterwards.
+func (p *processor) processTimeseries(ts *prompb.TimeSeries) (string, error) {
+	tenant, idx := findTenantPromLabels(p.cfg.Tenant.LabelList, ts.Labels)
 
-func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err error) {
-	idx := 0
-
-outer:
-	for i, l := range ts.Labels {
-		for _, configuredLabel := range p.cfg.Tenant.LabelList {
-			if l.Name == configuredLabel {
-				tenant, idx = l.Value, i
-				break outer // LabelList is reversed so last entry from config is still preferred
-			}
-		}
-	}
-
-	if tenant == "" {
+	if idx < 0 {
 		if p.cfg.Tenant.Default == "" {
 			return "", fmt.Errorf("label(s): {'%s'} not found", strings.Join(p.cfg.Tenant.LabelList, "','"))
 		}
@@ -182,8 +174,8 @@ outer:
 		// Order is important. See:
 		// https://github.com/thanos-io/thanos/issues/6452
 		// https://github.com/prometheus/prometheus/issues/11505
-		ts.Labels = removeOrdered(ts.Labels, idx)
+		ts.Labels = slices.Delete(ts.Labels, idx, idx+1)
 	}
 
-	return
+	return tenant, nil
 }

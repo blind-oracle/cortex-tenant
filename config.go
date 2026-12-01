@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -171,13 +171,21 @@ func (c *config) applyDefaults() {
 		c.Tenant.Label = "__tenant__"
 	}
 
-	// Default to the Label if list is empty
-	if len(c.Tenant.LabelList) == 0 {
-		c.Tenant.LabelList = append(c.Tenant.LabelList, c.Tenant.Label)
-	} else {
-		// Reverse entries to always prefer last label in list when found
-		slices.Reverse(c.Tenant.LabelList)
+	// Drop empty entries, e.g. from "a, b," in the env var
+	labels := make([]string, 0, len(c.Tenant.LabelList))
+	for _, l := range c.Tenant.LabelList {
+		if l = strings.TrimSpace(l); l != "" {
+			labels = append(labels, l)
+		}
 	}
+
+	// Default to the Label if list is empty.
+	// Otherwise the labels are tried in the configured order: the first one found wins.
+	if len(labels) == 0 {
+		labels = append(labels, c.Tenant.Label)
+	}
+
+	c.Tenant.LabelList = labels
 }
 
 func (c *config) validate() error {

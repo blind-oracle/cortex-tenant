@@ -206,6 +206,18 @@ func Test_handle_logs_bombs(t *testing.T) {
 	assert.Empty(t, e.up.requests())
 }
 
+// Tests that the first label of the label list that is present wins
+func Test_processStream_labelListPrecedence(t *testing.T) {
+	p := createProcessor(t, func(cfg *config) {
+		cfg.Tenant.LabelList = []string{"tenant", "other_tenant"}
+	})
+
+	s := lokiStream(`{other_tenant="b", tenant="a"}`, lokiEntry("1"))
+	tenant, err := p.processStream(&s)
+	require.NoError(t, err)
+	assert.Equal(t, "a", tenant)
+}
+
 func Test_processStream(t *testing.T) {
 	p := createProcessor(t, nil)
 
