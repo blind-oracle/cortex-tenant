@@ -1,9 +1,7 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/golang/snappy"
@@ -49,47 +47,44 @@ var (
 		Name:      "timeseries_requests",
 		Help:      "The total number of tenant-specific timeseries writes.",
 	}, []string{"tenant"})
+
+	timeseriesRequestMetrics = requestMetrics{
+		requests: metricTimeseriesRequests,
+		errors:   metricTimeseriesRequestErrors,
+		duration: metricTimeseriesRequestDurationMilliseconds,
+	}
 )
 
 func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
-	metricTimeseriesBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
+	metricTimeseriesBatchesReceivedBytes.Observe(float64(len(ctx.Request.Body())))
 	metricTimeseriesBatchesReceived.Inc()
+
 	wrReqIn, err := p.unmarshalPromWrite(ctx.Request.Body())
 	if err != nil {
 		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
-	tenantPrefix := p.cfg.Tenant.Prefix
-
-	if p.cfg.Tenant.PrefixPreferSource {
-		sourceTenantPrefix := string(ctx.Request.Header.Peek(p.cfg.Tenant.Header))
-		if sourceTenantPrefix != "" {
-			tenantPrefix = sourceTenantPrefix + "-"
-		}
-	}
-
+	tenantPrefix := p.tenantPrefix(ctx)
 	clientIP := ctx.RemoteAddr()
 	reqID, _ := uuid.NewRandom()
 
 	if len(wrReqIn.Timeseries) == 0 {
-		// If there's metadata - just accept the request and drop it
-		if len(wrReqIn.Metadata) > 0 {
-			if p.cfg.Metadata && p.cfg.Tenant.Default != "" {
-				r := p.send(p.cfg.Target, clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, wrReqIn.Marshal)
-				if r.err != nil {
-					ctx.Error(r.err.Error(), fh.StatusInternalServerError)
-					p.Errorf("src=%s req_id=%s: unable to proxy metadata: %s", clientIP, reqID, r.err)
-					return
-				}
-				ctx.SetStatusCode(r.code)
-				ctx.SetBody(r.body)
-			}
-
+		if len(wrReqIn.Metadata) == 0 {
+			ctx.Error("No timeseries found in the request", fh.StatusBadRequest)
 			return
 		}
 
-		ctx.Error("No timeseries found in the request", fh.StatusBadRequest)
+		// Metadata can't be divided into tenants: send it to the default tenant, if any, or drop it
+		if !p.cfg.Metadata || p.cfg.Tenant.Default == "" {
+			return
+		}
+
+		r := p.send(p.cfg.Target, clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, func() ([]byte, error) {
+			return p.marshalPromWrite(wrReqIn)
+		})
+
+		p.respond(ctx, clientIP, reqID, []result{r}, timeseriesRequestMetrics)
 		return
 	}
 
@@ -99,54 +94,8 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 		return
 	}
 
-	metricTenant := ""
-	var errs []error
 	results := p.dispatch(p.cfg.Target, clientIP, reqID, tenantPrefix, m)
-
-	code, body := 0, []byte("Ok")
-
-	// Return 204 regardless of errors if AcceptAll is enabled
-	if p.cfg.Tenant.AcceptAll {
-		code, body = 204, nil
-		goto out
-	}
-
-	for _, r := range results {
-		if p.cfg.MetricsIncludeTenant {
-			metricTenant = r.tenant
-		}
-
-		metricTimeseriesRequests.WithLabelValues(metricTenant).Inc()
-
-		if r.err != nil {
-			metricTimeseriesRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = append(errs, r.err)
-			p.Errorf("src=%s %s", clientIP, r.err)
-			continue
-		}
-
-		if r.code < 200 || r.code >= 300 {
-			if p.cfg.LogResponseErrors {
-				p.Errorf("src=%s req_id=%s HTTP code %d (%s)", clientIP, reqID, r.code, string(r.body))
-			}
-		}
-
-		if r.code > code {
-			code, body = r.code, r.body
-		}
-
-		metricTimeseriesRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
-	}
-
-	if len(errs) > 0 {
-		ctx.Error(errors.Join(errs...).Error(), fh.StatusInternalServerError)
-		return
-	}
-
-out:
-	// Pass back max status code from upstream response
-	ctx.SetBody(body)
-	ctx.SetStatusCode(code)
+	p.respond(ctx, clientIP, reqID, results, timeseriesRequestMetrics)
 }
 
 func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[string]func() ([]byte, error), error) {
@@ -159,11 +108,7 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 			return nil, err
 		}
 
-		if p.cfg.MetricsIncludeTenant {
-			metricTimeseriesReceived.WithLabelValues(tenant).Inc()
-		} else {
-			metricTimeseriesReceived.WithLabelValues("").Inc()
-		}
+		metricTimeseriesReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 
 		wrReqOut, ok := m[tenant]
 		if !ok {

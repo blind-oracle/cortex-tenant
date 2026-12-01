@@ -263,8 +263,58 @@ func Test_handle_upstreamUnreachable(t *testing.T) {
 
 	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t, series("__tenant__", tenant)))
 	assert.Equal(t, fh.StatusInternalServerError, r.code)
+	assert.Contains(t, r.body, tenant)
 
 	assert.Equal(t, before+1, testutil.ToFloat64(metricTimeseriesRequestErrors.WithLabelValues(tenant)))
+}
+
+// Tests that AcceptAll returns 204 even if the upstream fails, but still records the metrics
+func Test_handle_acceptAll(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.AcceptAll = true
+	})
+	e.stopUpstream()
+
+	tenant := "acceptall"
+	beforeReqs := testutil.ToFloat64(metricTimeseriesRequests.WithLabelValues(tenant))
+	beforeErrs := testutil.ToFloat64(metricTimeseriesRequestErrors.WithLabelValues(tenant))
+
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t, series("__tenant__", tenant)))
+	assert.Equal(t, fh.StatusNoContent, r.code)
+	assert.Empty(t, r.body)
+
+	assert.Equal(t, beforeReqs+1, testutil.ToFloat64(metricTimeseriesRequests.WithLabelValues(tenant)))
+	assert.Equal(t, beforeErrs+1, testutil.ToFloat64(metricTimeseriesRequestErrors.WithLabelValues(tenant)))
+}
+
+// Tests that metadata-only requests are sent to the default tenant, in a format the upstream can decode
+func Test_handle_metadata(t *testing.T) {
+	metadata := &prompb.WriteRequest{
+		Metadata: []prompb.MetricMetadata{{
+			Type:             prompb.MetricMetadata_COUNTER,
+			MetricFamilyName: "foobar",
+			Help:             "Some help",
+		}},
+	}
+
+	// Dropped by default
+	e := newTestEnv(t, nil)
+	r := e.request(t, fh.MethodPost, "/push", promWriteBody(t, metadata))
+	assert.Equal(t, fh.StatusOK, r.code)
+	assert.Empty(t, e.up.requests())
+
+	// Forwarded if enabled
+	e = newTestEnv(t, func(cfg *config) {
+		cfg.Metadata = true
+		cfg.Tenant.Prefix = "pfx-"
+	})
+
+	r = e.request(t, fh.MethodPost, "/push", promWriteBody(t, metadata))
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	require.Contains(t, reqs, "pfx-default")
+	assert.Equal(t, metadata.Metadata, decodePromWrite(t, reqs["pfx-default"].body).Metadata)
 }
 
 // Tests that the egress basic auth header is sent upstream

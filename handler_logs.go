@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/golang/snappy"
@@ -50,89 +49,40 @@ var (
 		Name:      "streams_requests",
 		Help:      "The total number of tenant-specific streams writes.",
 	}, []string{"tenant"})
+
+	streamsRequestMetrics = requestMetrics{
+		requests: metricStreamsRequests,
+		errors:   metricStreamsRequestErrors,
+		duration: metricStreamsRequestDurationMilliseconds,
+	}
 )
 
 func (p *processor) handleLogs(ctx *fh.RequestCtx) {
-	metricStreamsBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
+	metricStreamsBatchesReceivedBytes.Observe(float64(len(ctx.Request.Body())))
 	metricStreamsBatchesReceived.Inc()
 
-	wrReqIn, err := p.decodeLokiPush(ctx)
+	pushReq, err := p.decodeLokiPush(ctx)
 	if err != nil {
 		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
-	tenantPrefix := p.cfg.Tenant.Prefix
-
-	if p.cfg.Tenant.PrefixPreferSource {
-		sourceTenantPrefix := string(ctx.Request.Header.Peek(p.cfg.Tenant.Header))
-		if sourceTenantPrefix != "" {
-			tenantPrefix = sourceTenantPrefix + "-"
-		}
-	}
-
-	clientIP := ctx.RemoteAddr()
-	reqID, _ := uuid.NewRandom()
-
-	if len(wrReqIn.Streams) == 0 || len(wrReqIn.Streams[0].Entries) == 0 {
+	if len(pushReq.Streams) == 0 || len(pushReq.Streams[0].Entries) == 0 {
 		ctx.Error("error at least one valid stream is required for ingestion", fh.StatusUnprocessableEntity)
 		return
 	}
 
-	m, err := p.createPushRequests(wrReqIn)
+	m, err := p.createPushRequests(pushReq)
 	if err != nil {
 		ctx.Error(err.Error(), fh.StatusBadRequest)
 		return
 	}
 
-	metricTenant := ""
-	var errs []error
-	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, tenantPrefix, m)
+	clientIP := ctx.RemoteAddr()
+	reqID, _ := uuid.NewRandom()
 
-	code, body := 0, []byte("Ok")
-
-	// Return 204 regardless of errors if AcceptAll is enabled
-	if p.cfg.Tenant.AcceptAll {
-		code, body = 204, nil
-		goto out
-	}
-
-	for _, r := range results {
-		if p.cfg.MetricsIncludeTenant {
-			metricTenant = r.tenant
-		}
-
-		metricStreamsRequests.WithLabelValues(metricTenant).Inc()
-
-		if r.err != nil {
-			metricStreamsRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = append(errs, r.err)
-			p.Errorf("src=%s %s", clientIP, r.err)
-			continue
-		}
-
-		if r.code < 200 || r.code >= 300 {
-			if p.cfg.LogResponseErrors {
-				p.Errorf("src=%s req_id=%s HTTP code %d (%s)", clientIP, reqID, r.code, string(r.body))
-			}
-		}
-
-		if r.code > code {
-			code, body = r.code, r.body
-		}
-
-		metricStreamsRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
-	}
-
-	if len(errs) > 0 {
-		ctx.Error(errors.Join(errs...).Error(), fh.StatusInternalServerError)
-		return
-	}
-
-out:
-	// Pass back max status code from upstream response
-	ctx.SetBody(body)
-	ctx.SetStatusCode(code)
+	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, p.tenantPrefix(ctx), m)
+	p.respond(ctx, clientIP, reqID, results, streamsRequestMetrics)
 }
 
 func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]func() ([]byte, error), error) {
@@ -145,11 +95,7 @@ func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]fu
 			return nil, err
 		}
 
-		if p.cfg.MetricsIncludeTenant {
-			metricStreamsReceived.WithLabelValues(tenant).Inc()
-		} else {
-			metricStreamsReceived.WithLabelValues("").Inc()
-		}
+		metricStreamsReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 
 		wrReqOut, ok := m[tenant]
 		if !ok {

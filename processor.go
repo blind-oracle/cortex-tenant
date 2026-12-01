@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/blind-oracle/go-common/logger"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/promql/parser"
 	fh "github.com/valyala/fasthttp"
 )
@@ -26,9 +28,16 @@ var errBodyTooLarge = errors.New("request body is too large")
 type result struct {
 	code     int
 	body     []byte
-	duration float64
+	duration float64 // milliseconds
 	tenant   string
 	err      error
+}
+
+// requestMetrics are the metrics recorded for the upstream requests of a handler.
+type requestMetrics struct {
+	requests *prometheus.CounterVec
+	errors   *prometheus.CounterVec
+	duration *prometheus.HistogramVec
 }
 
 type processor struct {
@@ -104,7 +113,7 @@ func newProcessor(c config) (*processor, error) {
 	}
 
 	if c.Auth.Egress.Username != "" {
-		authString := []byte(fmt.Sprintf("%s:%s", c.Auth.Egress.Username, c.Auth.Egress.Password))
+		authString := []byte(c.Auth.Egress.Username + ":" + c.Auth.Egress.Password)
 		p.auth.egressHeader = []byte("Basic " + base64.StdEncoding.EncodeToString(authString))
 	}
 
@@ -181,6 +190,26 @@ func (p *processor) handle(ctx *fh.RequestCtx) {
 	}
 
 	ctx.SetStatusCode(fh.StatusNotFound)
+}
+
+// tenantPrefix returns the prefix to add to tenant IDs for this request.
+func (p *processor) tenantPrefix(ctx *fh.RequestCtx) string {
+	if p.cfg.Tenant.PrefixPreferSource {
+		if src := ctx.Request.Header.Peek(p.cfg.Tenant.Header); len(src) > 0 {
+			return string(src) + "-"
+		}
+	}
+
+	return p.cfg.Tenant.Prefix
+}
+
+// metricTenant returns the tenant to use as a metric label value.
+func (p *processor) metricTenant(tenant string) string {
+	if p.cfg.MetricsIncludeTenant {
+		return tenant
+	}
+
+	return ""
 }
 
 // decodeSnappy decompresses a Snappy block, enforcing the decompressed size limit
@@ -284,7 +313,7 @@ func (p *processor) send(target string, clientIP net.Addr, reqID uuid.UUID, tena
 	r.code = resp.Header.StatusCode()
 	r.body = make([]byte, len(resp.Body()))
 	copy(r.body, resp.Body())
-	r.duration = time.Since(start).Seconds() / 1000
+	r.duration = float64(time.Since(start)) / float64(time.Millisecond)
 
 	return
 }
@@ -297,6 +326,50 @@ func (p *processor) fillRequestHeaders(
 	req.Header.Set("X-Cortex-Tenant-Client", clientIP.String())
 	req.Header.Set("X-Cortex-Tenant-ReqID", reqID.String())
 	req.Header.Set(p.cfg.Tenant.Header, tenant)
+}
+
+// respond records the metrics for the upstream results and writes the response:
+// the highest upstream status code with its body, 500 if any upstream request failed,
+// or 204 regardless of the results if AcceptAll is enabled.
+func (p *processor) respond(ctx *fh.RequestCtx, clientIP net.Addr, reqID uuid.UUID, results []result, rm requestMetrics) {
+	var errs []error
+	code, body := 0, []byte("Ok")
+
+	for _, r := range results {
+		metricTenant := p.metricTenant(r.tenant)
+		rm.requests.WithLabelValues(metricTenant).Inc()
+
+		if r.err != nil {
+			rm.errors.WithLabelValues(metricTenant).Inc()
+			errs = append(errs, fmt.Errorf("tenant %s: %w", r.tenant, r.err))
+			p.Errorf("src=%s req_id=%s tenant=%s: %s", clientIP, reqID, r.tenant, r.err)
+			continue
+		}
+
+		if (r.code < 200 || r.code >= 300) && p.cfg.LogResponseErrors {
+			p.Errorf("src=%s req_id=%s tenant=%s: HTTP code %d (%s)", clientIP, reqID, r.tenant, r.code, string(r.body))
+		}
+
+		if r.code > code {
+			code, body = r.code, r.body
+		}
+
+		rm.duration.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
+	}
+
+	if p.cfg.Tenant.AcceptAll {
+		ctx.SetStatusCode(fh.StatusNoContent)
+		return
+	}
+
+	if len(errs) > 0 {
+		ctx.Error(errors.Join(errs...).Error(), fh.StatusInternalServerError)
+		return
+	}
+
+	// Pass back max status code from upstream response
+	ctx.SetBody(body)
+	ctx.SetStatusCode(code)
 }
 
 func (p *processor) close() (err error) {

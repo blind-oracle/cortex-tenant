@@ -113,6 +113,16 @@ func Test_AuthHeader(t *testing.T) {
 	)
 }
 
+// Tests that the request duration is reported in milliseconds
+func Test_SendDurationMilliseconds(t *testing.T) {
+	r := runConfigTest(t, nil, func(ctx *fh.RequestCtx) {
+		time.Sleep(20 * time.Millisecond)
+	})
+
+	assert.GreaterOrEqual(t, r.duration, 20.0)
+	assert.Less(t, r.duration, 10000.0)
+}
+
 // Tests that if you set a CA Bundle File which doesn't exist, newProcessor appropriately
 // fails with an error
 func Test_CABundleFileFail(t *testing.T) {
