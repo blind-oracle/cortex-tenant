@@ -67,8 +67,9 @@ func (r *certReloader) reload() (bool, error) {
 		return false, fmt.Errorf("unable to read TLS key: %w", err)
 	}
 
+	// Before the first successful load the cached contents are nil, which equals empty files
 	r.mu.RLock()
-	unchanged := bytes.Equal(certPEM, r.certPEM) && bytes.Equal(keyPEM, r.keyPEM)
+	unchanged := r.cert != nil && bytes.Equal(certPEM, r.certPEM) && bytes.Equal(keyPEM, r.keyPEM)
 	r.mu.RUnlock()
 
 	if unchanged {

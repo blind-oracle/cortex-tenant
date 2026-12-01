@@ -115,4 +115,8 @@ func Test_certReloader_errors(t *testing.T) {
 
 	_, err = newCertReloader(writeTempFile(t, "bad.crt", []byte("garbage")), keyFile, time.Hour, log)
 	assert.Error(t, err)
+
+	// Empty files must not result in a server without a certificate
+	_, err = newCertReloader(writeTempFile(t, "empty.crt", nil), writeTempFile(t, "empty.key", nil), time.Hour, log)
+	assert.Error(t, err)
 }
