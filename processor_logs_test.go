@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -181,6 +182,26 @@ func Test_handle_logs_badRequests(t *testing.T) {
 			assert.Equal(t, tc.code, r.code, r.body)
 		})
 	}
+
+	assert.Empty(t, e.up.requests())
+}
+
+// Tests that decompression bombs are rejected
+func Test_handle_logs_bombs(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.MaxDecompressedSize = 1024 * 1024
+	})
+
+	gzipBomb := gzipBytes(t, make([]byte, 10*1024*1024))
+	require.Less(t, len(gzipBomb), 64*1024)
+
+	r := e.request(t, fh.MethodPost, "/loki/push", gzipBomb,
+		"Content-Type", "application/json", "Content-Encoding", "gzip")
+	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code, r.body)
+
+	snappyBomb := append(binary.AppendUvarint(nil, 0xFFFFFFF0), 0, 1, 2, 3)
+	r = e.request(t, fh.MethodPost, "/loki/push", snappyBomb, lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code, r.body)
 
 	assert.Empty(t, e.up.requests())
 }

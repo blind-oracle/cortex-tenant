@@ -56,7 +56,7 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 	metricTimeseriesBatchesReceived.Inc()
 	wrReqIn, err := p.unmarshalPromWrite(ctx.Request.Body())
 	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
+		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
@@ -186,9 +186,9 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 }
 
 func (p *processor) unmarshalPromWrite(b []byte) (*prompb.WriteRequest, error) {
-	decoded, err := snappy.Decode(nil, b)
+	decoded, err := p.decodeSnappy(b)
 	if err != nil {
-		return nil, fmt.Errorf("unable to unpack Snappy: %w", err)
+		return nil, err
 	}
 
 	req := &prompb.WriteRequest{}

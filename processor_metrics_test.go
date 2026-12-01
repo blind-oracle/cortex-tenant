@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -278,6 +279,27 @@ func Test_handle_egressAuth(t *testing.T) {
 	assert.Equal(t, "Basic dXNlcjpwYXNz", e.up.byTenant(t)["a"].authorization)
 }
 
+// Tests that a body claiming a huge decompressed size is rejected before decompressing it
+func Test_handle_snappyBomb(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	// Snappy block header claiming ~4GiB of output, followed by garbage
+	bomb := binary.AppendUvarint(nil, 0xFFFFFFF0)
+	bomb = append(bomb, 0, 1, 2, 3)
+
+	r := e.request(t, fh.MethodPost, "/push", bomb)
+	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code)
+
+	// A valid body that is over the configured limit is rejected too
+	e = newTestEnv(t, func(cfg *config) {
+		cfg.MaxDecompressedSize = 64
+	})
+
+	r = e.request(t, fh.MethodPost, "/push", snappy.Encode(nil, make([]byte, 65)))
+	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code)
+	assert.Empty(t, e.up.requests())
+}
+
 func Test_marshalPromWrite(t *testing.T) {
 	p := createProcessor(t, nil)
 
@@ -342,6 +364,32 @@ func Benchmark_marshal(b *testing.B) {
 		buf, _ := p.marshalPromWrite(wr)
 		_, _ = p.unmarshalPromWrite(buf)
 	}
+}
+
+func FuzzUnmarshalPromWrite(f *testing.F) {
+	p, err := newProcessor(config{MaxDecompressedSize: 1 << 20})
+	require.NoError(f, err)
+
+	valid, err := p.marshalPromWrite(&prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{series("__tenant__", "a", "job", "b")},
+		Metadata:   []prompb.MetricMetadata{{MetricFamilyName: "x"}},
+	})
+	require.NoError(f, err)
+
+	f.Add(valid)
+	f.Add([]byte{})
+	f.Add([]byte{0xFF})
+	f.Add(binary.AppendUvarint(nil, 0xFFFFFFF0))
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		wr, err := p.unmarshalPromWrite(b)
+		if err != nil {
+			return
+		}
+
+		// Whatever decodes must also be processable without panicking
+		_, _ = p.createWriteRequests(wr)
+	})
 }
 
 func TestRemoveOrdered(t *testing.T) {

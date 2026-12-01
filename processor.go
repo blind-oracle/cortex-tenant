@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,10 +15,14 @@ import (
 
 	"github.com/blind-oracle/go-common/logger"
 	"github.com/dyson/certman"
+	"github.com/golang/snappy"
 	"github.com/google/uuid"
 	"github.com/prometheus/prometheus/promql/parser"
 	fh "github.com/valyala/fasthttp"
 )
+
+// errBodyTooLarge is returned when a request body exceeds the configured limit after decompression.
+var errBodyTooLarge = errors.New("request body is too large")
 
 type result struct {
 	code     int
@@ -35,6 +40,8 @@ type processor struct {
 
 	promParser parser.Parser
 
+	maxDecompressedSize int
+
 	shuttingDown uint32
 
 	logger.Logger
@@ -46,9 +53,14 @@ type processor struct {
 
 func newProcessor(c config) (*processor, error) {
 	p := &processor{
-		cfg:        c,
-		Logger:     logger.NewSimpleLogger("proc"),
-		promParser: parser.NewParser(parser.Options{}),
+		cfg:                 c,
+		Logger:              logger.NewSimpleLogger("proc"),
+		promParser:          parser.NewParser(parser.Options{}),
+		maxDecompressedSize: c.MaxDecompressedSize,
+	}
+
+	if p.maxDecompressedSize <= 0 {
+		p.maxDecompressedSize = defaultMaxDecompressedSize
 	}
 
 	p.srv = &fh.Server{
@@ -166,6 +178,49 @@ func (p *processor) handle(ctx *fh.RequestCtx) {
 	}
 
 	ctx.SetStatusCode(fh.StatusNotFound)
+}
+
+// decodeSnappy decompresses a Snappy block, enforcing the decompressed size limit
+// before allocating the output buffer.
+func (p *processor) decodeSnappy(b []byte) ([]byte, error) {
+	n, err := snappy.DecodedLen(b)
+	if err != nil {
+		return nil, fmt.Errorf("unable to unpack Snappy: %w", err)
+	}
+
+	if n > p.maxDecompressedSize {
+		return nil, fmt.Errorf("%w: %d bytes after decompression, limit is %d", errBodyTooLarge, n, p.maxDecompressedSize)
+	}
+
+	decoded, err := snappy.Decode(nil, b)
+	if err != nil {
+		return nil, fmt.Errorf("unable to unpack Snappy: %w", err)
+	}
+
+	return decoded, nil
+}
+
+// decodeGzip decompresses a gzipped request body, enforcing the decompressed size limit.
+func (p *processor) decodeGzip(ctx *fh.RequestCtx) ([]byte, error) {
+	b, err := ctx.Request.BodyGunzipWithLimit(p.maxDecompressedSize)
+	if errors.Is(err, fh.ErrBodyTooLarge) {
+		return nil, fmt.Errorf("%w: limit is %d bytes after decompression", errBodyTooLarge, p.maxDecompressedSize)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("unable to unpack gzip: %w", err)
+	}
+
+	return b, nil
+}
+
+// bodyErrorStatus returns the HTTP status code for an error while decoding a request body.
+func bodyErrorStatus(err error) int {
+	if errors.Is(err, errBodyTooLarge) {
+		return fh.StatusRequestEntityTooLarge
+	}
+
+	return fh.StatusBadRequest
 }
 
 func (p *processor) dispatch(target string, clientIP net.Addr, reqID uuid.UUID, tenantPrefix string, m map[string]func() ([]byte, error)) (res []result) {

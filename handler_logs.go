@@ -56,25 +56,9 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	metricStreamsBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
 	metricStreamsBatchesReceived.Inc()
 
-	var wrReqIn *push.PushRequest
-	var err error
-	var body []byte
-	var contentTypeStr string
-	body, contentTypeStr, err = decodeRequestBodyAndContentType(ctx)
+	wrReqIn, err := p.decodeLokiPush(ctx)
 	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
-		return
-	}
-	switch {
-	case strings.HasPrefix(contentTypeStr, "application/x-protobuf"):
-		wrReqIn, err = p.unmarshalLokiPush(body)
-	case strings.HasPrefix(contentTypeStr, "application/json"):
-		wrReqIn, err = p.unmarshalLokiPushJSON(body)
-	default:
-		err = fmt.Errorf("unsupported Content-Type %s, must be application/x-protobuf or application/json", contentTypeStr)
-	}
-	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
+		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
@@ -187,6 +171,58 @@ func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]fu
 	return resM, nil
 }
 
+// decodeLokiPush decodes a Loki push request in protobuf or JSON format.
+func (p *processor) decodeLokiPush(ctx *fh.RequestCtx) (*push.PushRequest, error) {
+	body, contentType, err := p.decodeLokiBody(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case strings.HasPrefix(contentType, "application/x-protobuf"):
+		return p.unmarshalLokiPush(body)
+	case strings.HasPrefix(contentType, "application/json"):
+		return p.unmarshalLokiPushJSON(body)
+	default:
+		return nil, fmt.Errorf("unsupported Content-Type %s, must be application/x-protobuf or application/json", contentType)
+	}
+}
+
+// decodeLokiBody returns the decompressed request body and its content type.
+// Protobuf is always Snappy-compressed. JSON is not compressed unless Content-Encoding says so.
+func (p *processor) decodeLokiBody(ctx *fh.RequestCtx) (body []byte, contentType string, err error) {
+	ct := ctx.Request.Header.Peek(fh.HeaderContentType)
+	if len(ct) == 0 {
+		return nil, "", errors.New("missing Content-Type header")
+	}
+
+	contentType = string(ct)
+
+	switch encoding := string(ctx.Request.Header.Peek(fh.HeaderContentEncoding)); encoding {
+	case "":
+		if strings.HasPrefix(contentType, "application/x-protobuf") {
+			body, err = p.decodeSnappy(ctx.Request.Body())
+		} else {
+			body = ctx.Request.Body()
+		}
+
+	case "snappy":
+		body, err = p.decodeSnappy(ctx.Request.Body())
+
+	case "gzip":
+		body, err = p.decodeGzip(ctx)
+
+	default:
+		err = fmt.Errorf("unsupported Content-Encoding %s, must be snappy or gzip", encoding)
+	}
+
+	if err != nil {
+		return nil, "", err
+	}
+
+	return body, contentType, nil
+}
+
 func (p *processor) marshalLokiPush(req *push.PushRequest) ([]byte, error) {
 	b, err := req.Marshal()
 	if err != nil {
@@ -257,43 +293,4 @@ func (p *processor) streamLabels(s *push.Stream) ([]push.LabelAdapter, error) {
 		})
 	})
 	return result, nil
-}
-
-func decodeRequestBodyAndContentType(ctx *fh.RequestCtx) (body []byte, contentTypeStr string, err error) {
-	contentType := ctx.Request.Header.Peek("Content-Type")
-	if contentType == nil {
-		err = errors.New("missing Content-Type header")
-		return nil, "", err
-	}
-	contentTypeStr = string(contentType)
-	encoding := ctx.Request.Header.Peek("Content-Encoding")
-	if encoding == nil {
-		// Protobuf must always be snappy encoded and json not encoded unless specified
-		if strings.HasPrefix(contentTypeStr, "application/x-protobuf") {
-			body, err = snappy.Decode(nil, ctx.Request.Body())
-			if err != nil {
-				return nil, "", err
-			}
-		} else {
-			body = ctx.Request.Body()
-		}
-	} else {
-		encodingStr := string(encoding)
-		switch encodingStr {
-		case "snappy":
-			body, err = snappy.Decode(nil, ctx.Request.Body())
-			if err != nil {
-				return nil, "", err
-			}
-		case "gzip":
-			body, err = ctx.Request.BodyGunzip()
-			if err != nil {
-				return nil, "", err
-			}
-		default:
-			err = fmt.Errorf("unsupported Content-Encoding %s, must be snappy or gzip", encodingStr)
-			return nil, "", err
-		}
-	}
-	return body, contentTypeStr, nil
 }

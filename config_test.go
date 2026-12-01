@@ -26,6 +26,7 @@ metadata: true
 log_response_errors: true
 max_connection_duration: 1m
 max_conns_per_host: 8
+max_decompressed_size: 1048576
 
 auth:
   egress:
@@ -71,6 +72,7 @@ func Test_configLoad_full(t *testing.T) {
 	assert.True(t, cfg.LogResponseErrors)
 	assert.Equal(t, time.Minute, cfg.MaxConnDuration)
 	assert.Equal(t, 8, cfg.MaxConnsPerHost)
+	assert.Equal(t, 1048576, cfg.MaxDecompressedSize)
 
 	assert.Equal(t, "user", cfg.Auth.Egress.Username)
 	assert.Equal(t, "secret", cfg.Auth.Egress.Password)
@@ -100,6 +102,7 @@ func Test_configLoad_defaults(t *testing.T) {
 		assert.Equal(t, 60*time.Second, cfg.IdleTimeout)
 		assert.Equal(t, 512, cfg.Concurrency)
 		assert.Equal(t, 64, cfg.MaxConnsPerHost)
+		assert.Equal(t, defaultMaxDecompressedSize, cfg.MaxDecompressedSize)
 		assert.Equal(t, "X-Scope-OrgID", cfg.Tenant.Header)
 		assert.Equal(t, "__tenant__", cfg.Tenant.Label)
 		assert.Equal(t, []string{"__tenant__"}, cfg.Tenant.LabelList)
@@ -131,6 +134,7 @@ func Test_configLoad_env(t *testing.T) {
 	t.Setenv("CT_TARGET", "https://other")
 	t.Setenv("CT_TIMEOUT", "3s")
 	t.Setenv("CT_CONCURRENCY", "3")
+	t.Setenv("CT_MAX_DECOMPRESSED_SIZE", "2048")
 	t.Setenv("CT_AUTH_EGRESS_USERNAME", "envuser")
 	t.Setenv("CT_AUTH_EGRESS_PASSWORD", "envpass")
 	t.Setenv("CT_TLS_CERT_FILE", "/env.crt")
@@ -144,6 +148,7 @@ func Test_configLoad_env(t *testing.T) {
 	assert.Equal(t, "https://other", cfg.Target)
 	assert.Equal(t, 3*time.Second, cfg.Timeout)
 	assert.Equal(t, 3, cfg.Concurrency)
+	assert.Equal(t, 2048, cfg.MaxDecompressedSize)
 	assert.Equal(t, "envuser", cfg.Auth.Egress.Username)
 	assert.Equal(t, "envpass", cfg.Auth.Egress.Password)
 	assert.Equal(t, "/env.crt", cfg.Auth.Ingress.TlsConfig.CertFile)
@@ -167,6 +172,7 @@ func Test_configLoad_errors(t *testing.T) {
 		"unknown nested field":   {"tenant:\n  foo: bar\n", "unable to parse config"},
 		"invalid duration":       {"timeout: soon\n", "unable to parse config"},
 		"user without password":  {"auth:\n  egress:\n    username: foo\n", "password"},
+		"negative max size":      {"max_decompressed_size: -1\n", "max_decompressed_size"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := configLoad(writeTempFile(t, "config.yml", []byte(tc.yaml)))

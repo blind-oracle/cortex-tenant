@@ -19,6 +19,9 @@ const (
 	defaultTarget     = "http://127.0.0.1:9090/api/v1/push"
 	defaultTargetLoki = "http://127.0.0.1:3100/loki/api/v1/push"
 
+	// defaultMaxDecompressedSize matches the default max receive message size of Cortex/Mimir distributors.
+	defaultMaxDecompressedSize = 100 * 1024 * 1024
+
 	redactedValue = "[REDACTED]"
 )
 
@@ -41,6 +44,10 @@ type config struct {
 	LogResponseErrors bool          `yaml:"log_response_errors" env:"CT_LOG_RESPONSE_ERRORS"`
 	MaxConnDuration   time.Duration `yaml:"max_connection_duration" env:"CT_MAX_CONN_DURATION"`
 	MaxConnsPerHost   int           `env:"CT_MAX_CONNS_PER_HOST" yaml:"max_conns_per_host"`
+
+	// Maximum size of a request body after decompression, in bytes.
+	// Protects against decompression bombs.
+	MaxDecompressedSize int `yaml:"max_decompressed_size" env:"CT_MAX_DECOMPRESSED_SIZE"`
 
 	Auth struct {
 		Egress struct {
@@ -152,6 +159,10 @@ func (c *config) applyDefaults() {
 		c.MaxConnsPerHost = 64
 	}
 
+	if c.MaxDecompressedSize == 0 {
+		c.MaxDecompressedSize = defaultMaxDecompressedSize
+	}
+
 	if c.Tenant.Header == "" {
 		c.Tenant.Header = "X-Scope-OrgID"
 	}
@@ -180,6 +191,10 @@ func (c *config) validate() error {
 
 	if c.Auth.Egress.Username != "" && c.Auth.Egress.Password == "" {
 		return errors.New("egress auth user specified, but the password is not")
+	}
+
+	if c.MaxDecompressedSize < 0 {
+		return fmt.Errorf("max_decompressed_size must not be negative, got %d", c.MaxDecompressedSize)
 	}
 
 	return nil
