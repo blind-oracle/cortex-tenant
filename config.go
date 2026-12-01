@@ -18,6 +18,8 @@ import (
 const (
 	defaultTarget     = "http://127.0.0.1:9090/api/v1/push"
 	defaultTargetLoki = "http://127.0.0.1:3100/loki/api/v1/push"
+
+	redactedValue = "[REDACTED]"
 )
 
 type config struct {
@@ -196,4 +198,28 @@ func validateTargetURL(name, target string) error {
 	}
 
 	return nil
+}
+
+// redacted returns a copy of the config that is safe to log.
+func (c *config) redacted() config {
+	r := *c
+
+	if r.Auth.Egress.Password != "" {
+		r.Auth.Egress.Password = redactedValue
+	}
+
+	r.Target = redactURL(r.Target)
+	r.TargetLoki = redactURL(r.TargetLoki)
+
+	return r
+}
+
+// redactURL hides the password of a URL with credentials, e.g. https://user:pass@host.
+func redactURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+
+	return u.Redacted()
 }

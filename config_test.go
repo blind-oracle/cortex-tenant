@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -179,4 +180,30 @@ func Test_configLoad_errors(t *testing.T) {
 	t.Setenv("CT_TIMEOUT", "soon")
 	_, err = configLoad("")
 	require.ErrorContains(t, err, "unable to parse env vars")
+}
+
+// Tests that the password is hidden in the config to be logged, without changing the config itself
+func Test_config_redacted(t *testing.T) {
+	cfg := loadTestConfig(t, fullTestConfig)
+
+	r := cfg.redacted()
+	assert.Equal(t, redactedValue, r.Auth.Egress.Password)
+	assert.Equal(t, "user", r.Auth.Egress.Username)
+	assert.Equal(t, "secret", cfg.Auth.Egress.Password)
+
+	b, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "secret")
+
+	// Credentials in the target URLs are hidden too
+	cfg.Target = "https://user:urlsecret@cortex/push"
+	r = cfg.redacted()
+	assert.NotContains(t, r.Target, "urlsecret")
+	assert.Contains(t, r.Target, "user")
+	assert.Equal(t, "https://user:urlsecret@cortex/push", cfg.Target)
+	assert.Equal(t, "https://loki/loki/api/v1/push", r.TargetLoki)
+
+	// An empty password stays empty
+	cfg = loadTestConfig(t, baseTestConfig)
+	assert.Empty(t, cfg.redacted().Auth.Egress.Password)
 }
