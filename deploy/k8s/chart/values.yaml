@@ -109,8 +109,9 @@ config:
   max_conns_per_host: 64
   # -- Maximum size of a request body after decompression, in bytes.
   # Larger requests are rejected with HTTP code 413. Protects against decompression bombs.
+  # Leave empty to use the default of 100MiB. Setting it requires an image newer than v2.1.0.
   # (env: `CT_MAX_DECOMPRESSED_SIZE`)
-  max_decompressed_size: 104857600
+  max_decompressed_size:
   # -- If set this file is loaded as the CA Bundle for verifying TLS certificates sent by the upstream server.
   # This field is ignored if customCA is set.
   # (env: `CT_CA_BUNDLE_FILE`)

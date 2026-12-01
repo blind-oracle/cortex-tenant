@@ -22,7 +22,10 @@ data:
     log_response_errors: {{ .Values.config.log_response_errors }}
     max_connection_duration: {{ .Values.config.max_connection_duration }}
     max_conns_per_host: {{ .Values.config.max_conns_per_host }}
-    max_decompressed_size: {{ .Values.config.max_decompressed_size | int64 }}
+    {{- /* Only rendered when set: images up to v2.1.0 reject unknown keys */}}
+    {{- with .Values.config.max_decompressed_size }}
+    max_decompressed_size: {{ . | int64 }}
+    {{- end }}
     auth:
       egress:
         tls_config:

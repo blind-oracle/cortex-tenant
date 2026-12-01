@@ -254,11 +254,13 @@
           "default": 64
         },
         "max_decompressed_size": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "title": "Max Decompressed Size",
-          "description": "Maximum size of a request body after decompression, in bytes",
-          "minimum": 0,
-          "default": 104857600
+          "description": "Maximum size of a request body after decompression, in bytes. Empty for the default of 100MiB",
+          "minimum": 0
         },
         "ca_bundle_file": {
           "type": [
