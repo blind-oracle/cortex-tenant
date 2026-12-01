@@ -23,8 +23,9 @@ type lokiJSONPushRequest struct {
 }
 
 type lokiJSONStream struct {
-	Stream map[string]string `json:"stream"`
-	Values []json.RawMessage `json:"values"`
+	// Pointers to tell null values apart, which json.Unmarshal decodes as empty strings
+	Stream map[string]*string `json:"stream"`
+	Values []json.RawMessage  `json:"values"`
 }
 
 // decodeLokiPushJSON decodes a JSON Loki push request into its protobuf representation.
@@ -45,8 +46,17 @@ func decodeLokiPushJSON(b []byte) (*push.PushRequest, error) {
 			continue
 		}
 
+		lbls := make(map[string]string, len(s.Stream))
+		for name, value := range s.Stream {
+			if value == nil {
+				return nil, fmt.Errorf("stream %d: value of label %q must be a string", i, name)
+			}
+
+			lbls[name] = *value
+		}
+
 		stream := push.Stream{
-			Labels:  lokiLabelsString(s.Stream),
+			Labels:  lokiLabelsString(lbls),
 			Entries: make([]push.Entry, 0, len(s.Values)),
 		}
 
@@ -81,7 +91,7 @@ func decodeLokiJSONEntry(raw json.RawMessage) (e push.Entry, err error) {
 	}
 
 	var ts string
-	if err = json.Unmarshal(parts[0], &ts); err != nil {
+	if err = unmarshalString(parts[0], &ts); err != nil {
 		return e, fmt.Errorf("timestamp must be a string: %w", err)
 	}
 
@@ -92,7 +102,7 @@ func decodeLokiJSONEntry(raw json.RawMessage) (e push.Entry, err error) {
 
 	e.Timestamp = time.Unix(0, nsec).UTC()
 
-	if err = json.Unmarshal(parts[1], &e.Line); err != nil {
+	if err = unmarshalString(parts[1], &e.Line); err != nil {
 		return e, fmt.Errorf("log line must be a string: %w", err)
 	}
 
@@ -170,6 +180,15 @@ func lokiLabelsString(m map[string]string) string {
 	b.WriteByte('}')
 
 	return b.String()
+}
+
+// unmarshalString decodes a JSON string. Unlike json.Unmarshal, it rejects null.
+func unmarshalString(raw json.RawMessage, s *string) error {
+	if isJSONNull(raw) {
+		return errors.New("got null")
+	}
+
+	return json.Unmarshal(raw, s)
 }
 
 func isJSONNull(raw json.RawMessage) bool {
