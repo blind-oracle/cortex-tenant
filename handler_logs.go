@@ -1,21 +1,17 @@
 package main
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
-	"github.com/grafana/loki/v3/pkg/logproto"
-	lokiunmarshal "github.com/grafana/loki/v3/pkg/util/unmarshal"
-	me "github.com/hashicorp/go-multierror"
-	"github.com/pkg/errors"
+	"github.com/grafana/loki/pkg/push"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/model/labels"
 	fh "github.com/valyala/fasthttp"
 )
 
@@ -60,7 +56,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	metricStreamsBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
 	metricStreamsBatchesReceived.Inc()
 
-	var wrReqIn *logproto.PushRequest
+	var wrReqIn *push.PushRequest
 	var err error
 	var body []byte
 	var contentTypeStr string
@@ -73,7 +69,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	case strings.HasPrefix(contentTypeStr, "application/x-protobuf"):
 		wrReqIn, err = p.unmarshalLokiPush(body)
 	case strings.HasPrefix(contentTypeStr, "application/json"):
-		wrReqIn, err = p.unmarshalLokiPushJson(body)
+		wrReqIn, err = p.unmarshalLokiPushJSON(body)
 	default:
 		err = fmt.Errorf("unsupported Content-Type %s, must be application/x-protobuf or application/json", contentTypeStr)
 	}
@@ -106,7 +102,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	}
 
 	metricTenant := ""
-	var errs *me.Error
+	var errs []error
 	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, tenantPrefix, m)
 
 	code, body := 0, []byte("Ok")
@@ -126,7 +122,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 
 		if r.err != nil {
 			metricStreamsRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = me.Append(errs, r.err)
+			errs = append(errs, r.err)
 			p.Errorf("src=%s %s", clientIP, r.err)
 			continue
 		}
@@ -144,8 +140,8 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 		metricStreamsRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
 	}
 
-	if errs.ErrorOrNil() != nil {
-		ctx.Error(errs.Error(), fh.StatusInternalServerError)
+	if len(errs) > 0 {
+		ctx.Error(errors.Join(errs...).Error(), fh.StatusInternalServerError)
 		return
 	}
 
@@ -155,9 +151,9 @@ out:
 	ctx.SetStatusCode(code)
 }
 
-func (p *processor) createPushRequests(wrReqIn *logproto.PushRequest) (map[string]func() ([]byte, error), error) {
+func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]func() ([]byte, error), error) {
 	// Create per-tenant push requests
-	m := map[string]*logproto.PushRequest{}
+	m := map[string]*push.PushRequest{}
 
 	for _, s := range wrReqIn.Streams {
 		tenant, err := p.processStream(&s)
@@ -173,7 +169,7 @@ func (p *processor) createPushRequests(wrReqIn *logproto.PushRequest) (map[strin
 
 		wrReqOut, ok := m[tenant]
 		if !ok {
-			wrReqOut = &logproto.PushRequest{}
+			wrReqOut = &push.PushRequest{}
 			m[tenant] = wrReqOut
 		}
 
@@ -191,52 +187,53 @@ func (p *processor) createPushRequests(wrReqIn *logproto.PushRequest) (map[strin
 	return resM, nil
 }
 
-func (p *processor) marshalLokiPush(wrReq *logproto.PushRequest) ([]byte, error) {
-	encoded, err := proto.Marshal(wrReq)
+func (p *processor) marshalLokiPush(req *push.PushRequest) ([]byte, error) {
+	b, err := req.Marshal()
 	if err != nil {
-		return nil, errors.Wrap(err, "Unable to marshal protobuf")
+		return nil, fmt.Errorf("unable to marshal protobuf: %w", err)
 	}
 
-	return snappy.Encode(nil, encoded), nil
+	return snappy.Encode(nil, b), nil
 }
 
-func (p *processor) unmarshalLokiPush(b []byte) (*logproto.PushRequest, error) {
-	req := &logproto.PushRequest{}
-	if err := proto.Unmarshal(b, req); err != nil {
+func (p *processor) unmarshalLokiPush(b []byte) (*push.PushRequest, error) {
+	req := &push.PushRequest{}
+	if err := req.Unmarshal(b); err != nil {
 		return nil, fmt.Errorf("unable to unmarshal protobuf: %w", err)
 	}
+
 	return req, nil
 }
 
-func (p *processor) unmarshalLokiPushJson(b []byte) (*logproto.PushRequest, error) {
-	reader := bytes.NewReader(b)
-	req := &logproto.PushRequest{}
-	if err := lokiunmarshal.DecodePushRequest(reader, req); err != nil {
+func (p *processor) unmarshalLokiPushJSON(b []byte) (*push.PushRequest, error) {
+	req, err := decodeLokiPushJSON(b)
+	if err != nil {
 		return nil, fmt.Errorf("unable to unmarshal json: %w", err)
 	}
+
 	return req, nil
 }
 
-func (p *processor) processStream(s *logproto.Stream) (tenant string, err error) {
-	labels, err := streamLabels(s)
+func (p *processor) processStream(s *push.Stream) (tenant string, err error) {
+	lbls, err := p.streamLabels(s)
 	if err != nil {
 		return "", err
 	}
-	tenant = findMatchingLabelValue(labels, p.cfg.Tenant.LabelList)
+	tenant = findMatchingLabelValue(lbls, p.cfg.Tenant.LabelList)
 	if tenant != "" {
 		return
 	}
 
 	// Fallback to default tenant if configured
 	if p.cfg.Tenant.Default == "" {
-		return "", fmt.Errorf("label(s): {'%s'} not found, actual values: %v", strings.Join(p.cfg.Tenant.LabelList, "','"), labels)
+		return "", fmt.Errorf("label(s): {'%s'} not found, actual values: %v", strings.Join(p.cfg.Tenant.LabelList, "','"), lbls)
 	}
 
 	return p.cfg.Tenant.Default, nil
 }
 
-func findMatchingLabelValue(labels []logproto.LabelAdapter, configuredLabels []string) string {
-	for _, l := range labels {
+func findMatchingLabelValue(lbls []push.LabelAdapter, configuredLabels []string) string {
+	for _, l := range lbls {
 		for _, configuredLabel := range configuredLabels {
 			if l.Name == configuredLabel {
 				return l.Value
@@ -246,19 +243,19 @@ func findMatchingLabelValue(labels []logproto.LabelAdapter, configuredLabels []s
 	return ""
 }
 
-func streamLabels(s *logproto.Stream) ([]logproto.LabelAdapter, error) {
+func (p *processor) streamLabels(s *push.Stream) ([]push.LabelAdapter, error) {
 	// Parse labels in prometheus format {foo="bar", baz="bax"}
-	lbls, err := parser.ParseMetric(s.Labels)
+	lbls, err := p.promParser.ParseMetric(s.Labels)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse stream labels: %w", err)
 	}
-	result := make([]logproto.LabelAdapter, 0, len(lbls))
-	for _, l := range lbls {
-		result = append(result, logproto.LabelAdapter{
+	result := make([]push.LabelAdapter, 0, lbls.Len())
+	lbls.Range(func(l labels.Label) {
+		result = append(result, push.LabelAdapter{
 			Name:  l.Name,
 			Value: l.Value,
 		})
-	}
+	})
 	return result, nil
 }
 

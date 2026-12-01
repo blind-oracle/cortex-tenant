@@ -1,15 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"time"
 
-	"github.com/caarlos0/env/v8"
-	"github.com/pkg/errors"
+	"github.com/caarlos0/env/v11"
 	fhu "github.com/valyala/fasthttp/fasthttputil"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 )
 
 type config struct {
@@ -69,16 +71,16 @@ func configLoad(file string) (*config, error) {
 	if file != "" {
 		y, err := os.ReadFile(file)
 		if err != nil {
-			return nil, errors.Wrap(err, "Unable to read config")
+			return nil, fmt.Errorf("unable to read config: %w", err)
 		}
 
-		if err := yaml.UnmarshalStrict(y, cfg); err != nil {
-			return nil, errors.Wrap(err, "Unable to parse config")
+		if err := parseConfigYAML(y, cfg); err != nil {
+			return nil, fmt.Errorf("unable to parse config: %w", err)
 		}
 	}
 
 	if err := env.Parse(cfg); err != nil {
-		return nil, errors.Wrap(err, "Unable to parse env vars")
+		return nil, fmt.Errorf("unable to parse env vars: %w", err)
 	}
 
 	if cfg.Listen == "" {
@@ -131,7 +133,7 @@ func configLoad(file string) (*config, error) {
 
 	if cfg.Auth.Egress.Username != "" {
 		if cfg.Auth.Egress.Password == "" {
-			return nil, fmt.Errorf("egress auth user specified, but the password is not")
+			return nil, errors.New("egress auth user specified, but the password is not")
 		}
 	}
 
@@ -140,4 +142,19 @@ func configLoad(file string) (*config, error) {
 	}
 
 	return cfg, nil
+}
+
+// parseConfigYAML loads the config from YAML, rejecting unknown fields.
+// An empty document (e.g. a file with only comments) is valid and leaves the config unchanged.
+func parseConfigYAML(y []byte, cfg *config) error {
+	l, err := yaml.NewLoader(bytes.NewReader(y), yaml.WithKnownFields())
+	if err != nil {
+		return err
+	}
+
+	if err := l.Load(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+
+	return nil
 }

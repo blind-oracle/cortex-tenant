@@ -6,8 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
-	"io/ioutil"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +15,7 @@ import (
 	"github.com/blind-oracle/go-common/logger"
 	"github.com/dyson/certman"
 	"github.com/google/uuid"
-	"github.com/pkg/errors"
+	"github.com/prometheus/prometheus/promql/parser"
 	fh "github.com/valyala/fasthttp"
 )
 
@@ -33,6 +33,8 @@ type processor struct {
 	srv *fh.Server
 	cli *fh.Client
 
+	promParser parser.Parser
+
 	shuttingDown uint32
 
 	logger.Logger
@@ -44,8 +46,9 @@ type processor struct {
 
 func newProcessor(c config) (*processor, error) {
 	p := &processor{
-		cfg:    c,
-		Logger: logger.NewSimpleLogger("proc"),
+		cfg:        c,
+		Logger:     logger.NewSimpleLogger("proc"),
+		promParser: parser.NewParser(parser.Options{}),
 	}
 
 	p.srv = &fh.Server{
@@ -75,9 +78,9 @@ func newProcessor(c config) (*processor, error) {
 	}
 
 	if caFile := c.Auth.Egress.TlsConfig.CaBundleFile; caFile != "" {
-		caCert, err := ioutil.ReadFile(caFile)
+		caCert, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, errors.Wrap(err, "Unable to load CA Bundle")
+			return nil, fmt.Errorf("unable to load CA bundle: %w", err)
 		}
 
 		caCertPool := x509.NewCertPool()
@@ -96,11 +99,11 @@ func newProcessor(c config) (*processor, error) {
 			c.Auth.Ingress.TlsConfig.KeyFile,
 		)
 		if err != nil {
-			return nil, errors.Wrap(err, "Unable to configure server TLS")
+			return nil, fmt.Errorf("unable to configure server TLS: %w", err)
 		}
 		err = cm.Watch()
 		if err != nil {
-			return nil, errors.Wrap(err, "Unable to configure server TLS")
+			return nil, fmt.Errorf("unable to configure server TLS: %w", err)
 		}
 
 		p.srv.TLSConfig.GetCertificate = cm.GetCertificate

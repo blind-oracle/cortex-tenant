@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
 	"github.com/prometheus/prometheus/prompb"
@@ -184,7 +183,7 @@ func sinkHandler(ctx *fh.RequestCtx) {
 	}
 
 	var req prompb.WriteRequest
-	if err := proto.Unmarshal(reqBuf, &req); err != nil {
+	if err := req.Unmarshal(reqBuf); err != nil {
 		ctx.Error(err.Error(), http.StatusBadRequest)
 		return
 	}

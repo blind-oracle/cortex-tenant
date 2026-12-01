@@ -1,15 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
-	me "github.com/hashicorp/go-multierror"
-	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/prompb"
@@ -102,7 +100,7 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 	}
 
 	metricTenant := ""
-	var errs *me.Error
+	var errs []error
 	results := p.dispatch(p.cfg.Target, clientIP, reqID, tenantPrefix, m)
 
 	code, body := 0, []byte("Ok")
@@ -122,7 +120,7 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 
 		if r.err != nil {
 			metricTimeseriesRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = me.Append(errs, r.err)
+			errs = append(errs, r.err)
 			p.Errorf("src=%s %s", clientIP, r.err)
 			continue
 		}
@@ -140,8 +138,8 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 		metricTimeseriesRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
 	}
 
-	if errs.ErrorOrNil() != nil {
-		ctx.Error(errs.Error(), fh.StatusInternalServerError)
+	if len(errs) > 0 {
+		ctx.Error(errors.Join(errs...).Error(), fh.StatusInternalServerError)
 		return
 	}
 
@@ -190,26 +188,23 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 func (p *processor) unmarshalPromWrite(b []byte) (*prompb.WriteRequest, error) {
 	decoded, err := snappy.Decode(nil, b)
 	if err != nil {
-		return nil, errors.Wrap(err, "Unable to unpack Snappy")
+		return nil, fmt.Errorf("unable to unpack Snappy: %w", err)
 	}
 
 	req := &prompb.WriteRequest{}
-	if err = proto.Unmarshal(decoded, req); err != nil {
-		return nil, errors.Wrap(err, "Unable to unmarshal protobuf")
+	if err = req.Unmarshal(decoded); err != nil {
+		return nil, fmt.Errorf("unable to unmarshal protobuf: %w", err)
 	}
 
 	return req, nil
 }
 
-func (p *processor) marshalPromWrite(wr *prompb.WriteRequest) (bufOut []byte, err error) {
-	b := make([]byte, wr.Size())
-
-	// Marshal to Protobuf
-	if _, err = wr.MarshalTo(b); err != nil {
-		return
+func (p *processor) marshalPromWrite(wr *prompb.WriteRequest) ([]byte, error) {
+	b, err := wr.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("unable to marshal protobuf: %w", err)
 	}
 
-	// Compress with Snappy
 	return snappy.Encode(nil, b), nil
 }
 

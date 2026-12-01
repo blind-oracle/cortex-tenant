@@ -6,9 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
-	"github.com/grafana/loki/v3/pkg/logproto"
+	"github.com/grafana/loki/pkg/push"
 	"github.com/stretchr/testify/assert"
 
 	fh "github.com/valyala/fasthttp"
@@ -38,10 +37,10 @@ tenant:
 )
 
 var (
-	entry1 = logproto.Entry{
+	entry1 = push.Entry{
 		Timestamp: time.Now().UTC(),
 		Line:      "Hello world",
-		Parsed: []logproto.LabelAdapter{
+		Parsed: []push.LabelAdapter{
 			{
 				Name:  "__tenant__",
 				Value: "foobar",
@@ -49,10 +48,10 @@ var (
 		},
 	}
 
-	entry2 = logproto.Entry{
+	entry2 = push.Entry{
 		Timestamp: time.Now().UTC(),
 		Line:      "Hello world",
-		StructuredMetadata: []logproto.LabelAdapter{
+		StructuredMetadata: []push.LabelAdapter{
 			{
 				Name:  "__tenantXXX",
 				Value: "foobaz",
@@ -60,10 +59,10 @@ var (
 		},
 	}
 
-	entry3 = logproto.Entry{
+	entry3 = push.Entry{
 		Timestamp: time.Now().UTC(),
 		Line:      "Hello world",
-		StructuredMetadata: []logproto.LabelAdapter{
+		StructuredMetadata: []push.LabelAdapter{
 			{
 				Name:  "__tenant__",
 				Value: "foobaz",
@@ -71,50 +70,50 @@ var (
 		},
 	}
 
-	testStream1 = logproto.Stream{
-		Entries: []logproto.Entry{
+	testStream1 = push.Stream{
+		Entries: []push.Entry{
 			entry1,
 		},
 		Labels: `{app="myapp",__tenant__="foobar"}`,
 		Hash:   1234,
 	}
 
-	testStream2 = logproto.Stream{
-		Entries: []logproto.Entry{
+	testStream2 = push.Stream{
+		Entries: []push.Entry{
 			entry2,
 		},
 		Labels: `{app="myapp",__tenantXXX="foobaz"}`,
 		Hash:   9012,
 	}
 
-	testStream3 = logproto.Stream{
-		Entries: []logproto.Entry{
+	testStream3 = push.Stream{
+		Entries: []push.Entry{
 			entry3,
 		},
 		Labels: `{app="myapp",__tenant__="foobaz"}`,
 		Hash:   5678,
 	}
 
-	testPRQ = &logproto.PushRequest{
-		Streams: []logproto.Stream{
+	testPRQ = &push.PushRequest{
+		Streams: []push.Stream{
 			testStream1,
 			testStream3,
 		},
 	}
 
-	testPRQ1 = &logproto.PushRequest{
-		Streams: []logproto.Stream{
+	testPRQ1 = &push.PushRequest{
+		Streams: []push.Stream{
 			testStream1,
 		},
 	}
 
-	testPRQ2 = &logproto.PushRequest{
-		Streams: []logproto.Stream{
+	testPRQ2 = &push.PushRequest{
+		Streams: []push.Stream{
 			testStream3,
 		},
 	}
 
-	testPRQ3 = &logproto.PushRequest{}
+	testPRQ3 = &push.PushRequest{}
 )
 
 func sinkHandlerLogs(ctx *fh.RequestCtx) {
@@ -124,8 +123,8 @@ func sinkHandlerLogs(ctx *fh.RequestCtx) {
 		return
 	}
 
-	var req logproto.PushRequest
-	if err := proto.Unmarshal(reqBuf, &req); err != nil {
+	var req push.PushRequest
+	if err := req.Unmarshal(reqBuf); err != nil {
 		ctx.Error(err.Error(), http.StatusBadRequest)
 		return
 	}
