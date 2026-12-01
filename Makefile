@@ -15,12 +15,10 @@ ARCH ?= amd64
 
 all: rpm deb
 
+# Each recipe line runs in its own shell, so the environment must be set on the same line
 build:
-	export GOARCH=$(ARCH)
-	export GOOS=$(OS)
-	export CGO_ENABLED=0
-	go test ./...
-	$(GO) build -ldflags "-s -w -extldflags \"-static\" -X main.Version=$(VERSION)"
+	$(GO) test ./...
+	GOOS=$(OS) GOARCH=$(ARCH) CGO_ENABLED=0 $(GO) build -ldflags "-s -w -X main.Version=$(VERSION)"
 
 prepare:
 	cd deploy && \

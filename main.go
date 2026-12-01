@@ -125,7 +125,7 @@ func main() {
 	}
 
 	log.Warnf("Listening on %s, sending to %s and %s", cfg.Listen, safeCfg.Target, safeCfg.TargetLoki)
-	log.Warnf("Started v%s", Version)
+	log.Warnf("Started v%s", strings.TrimPrefix(Version, "v"))
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM, os.Interrupt)
