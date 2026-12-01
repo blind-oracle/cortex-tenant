@@ -24,9 +24,14 @@ This software solves the problem using the following logic:
 
 - Receive Prometheus remote write or [Loki push](https://grafana.com/docs/loki/latest/reference/loki-http-api/#ingest-logs)
 - Search each timeseries/stream for a specific label name and extract a tenant ID from its value.
-  For Loki the stream labels are preferred over [structured metadata](https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/) labels.
+  If several labels are configured (`label_list`), the first one of the list that is present is used.
+  For Loki the stream labels are preferred over [structured metadata](https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/) labels:
+  if the stream labels have no tenant, the structured metadata of each log entry is checked, and the entries of a stream are split between tenants if needed.
   If the label wasn't found then it can fall back to a configurable default ID.
   If none is configured then the write/push request will be rejected with HTTP code 400
+- Checks that the tenant ID (with the optional prefix) is [valid](https://grafana.com/docs/mimir/latest/configure/about-tenant-ids/) for Cortex/Mimir/Loki:
+  at most 150 characters out of `a-z`, `A-Z`, `0-9`, `!`, `-`, `_`, `.`, `*`, `'`, `(` and `)`, and not `.` or `..`.
+  Otherwise the write/push request is rejected with HTTP code 400
 - Optionally removes this label from the timeseries/stream
 - Groups timeseries/streams by tenant
 - Issues a number of parallel per-tenant HTTP requests to Cortex/Mimir/Loki with the relevant tenant HTTP header (`X-Scope-OrgID` by default)
@@ -39,7 +44,13 @@ This software solves the problem using the following logic:
 
 - GET `/alive` returns 200 by default and 503 if the service is shutting down (if `timeout_shutdown` setting is > 0)
 - POST `/push` receives metrics from Prometheus - configure remote write to send here
-- POST `/loki/push` receives logs from Loki - configure push to send here
+- POST `/loki/push` receives logs from Loki - configure push to send here.
+  Accepts protobuf (Snappy-compressed) and JSON (optionally `gzip` or `snappy` compressed) bodies
+
+Other methods on `/push` and `/loki/push` get HTTP code 405, and unknown paths get 404.
+Requests that are larger than `max_decompressed_size` after decompression get 413.
+
+Metrics are served on `listen_metrics_address` at `/metrics`, and the profiling API (pprof) only on `listen_pprof` at `/debug/pprof/`.
 
 ### Configuration
 
@@ -53,15 +64,16 @@ See below for config file format and corresponding env vars.
 # env: CT_LISTEN
 listen: 0.0.0.0:8080
 
-# Profiling API, remove to disable
+# Profiling API (pprof), remove to disable.
+# Don't expose it publicly: it reveals internals and profiling is expensive.
 # env: CT_LISTEN_PPROF
-listen_pprof: 0.0.0.0:7008
+listen_pprof: 127.0.0.1:7008
 
-# Where to send the modified requests (Cortex/Mimir)
+# Where to send the modified requests (Cortex/Mimir). Must be an http:// or https:// URL
 # env: CT_TARGET
 target: http://127.0.0.1:9091/receive
 
-# Where to send the modified requests (Loki)
+# Where to send the modified requests (Loki). Must be an http:// or https:// URL
 # env: CT_TARGET_LOKI
 target_loki: http://127.0.0.1:3100/loki/api/v1/push
 
@@ -77,12 +89,26 @@ max_conns_per_host: 0
 
 # Authentication (optional)
 auth:
-  # Egress HTTP basic auth -> add `Authentication` header to outgoing requests
+  # Egress HTTP basic auth -> add `Authentication` header to outgoing requests.
+  # Use an https:// target, otherwise the credentials are sent in plain text.
   egress:
     # env: CT_AUTH_EGRESS_USERNAME
     username: foo
     # env: CT_AUTH_EGRESS_PASSWORD
     password: bar
+    tls_config:
+      # CA bundle (PEM) to verify the certificates of the targets, instead of the system ones
+      # env: CT_CA_BUNDLE_FILE
+      ca_bundle_file: /etc/cortex-tenant/ca.crt
+
+  # Serve HTTPS instead of HTTP. Both files must be set.
+  # The files are checked for changes every 10s, and a new certificate is loaded without a restart.
+  ingress:
+    tls_config:
+      # env: CT_TLS_CERT_FILE
+      cert_file: /etc/cortex-tenant/tls.crt
+      # env: CT_TLS_KEY_FILE
+      key_file: /etc/cortex-tenant/tls.key
 
 # Log level
 # env: CT_LOG_LEVEL
@@ -124,11 +150,17 @@ log_response_errors: true
 # env: CT_MAX_CONN_DURATION
 max_connection_duration: 0s
 
+# Maximum size of a request body after decompression, in bytes. 100MiB by default.
+# Larger requests are rejected with HTTP code 413. Protects against decompression bombs.
+# env: CT_MAX_DECOMPRESSED_SIZE
+max_decompressed_size: 104857600
+
 # Address where metrics are available
 # env: CT_LISTEN_METRICS_ADDRESS
 listen_metrics_address: 0.0.0.0:9090
 
-# If true, then a label with the tenant’s name will be added to the metrics
+# If true, then a label with the tenant’s name will be added to the metrics.
+# Mind the cardinality if tenants come from many different label values.
 # env: CT_METRICS_INCLUDE_TENANT
 metrics_include_tenant: true
 
@@ -137,8 +169,9 @@ tenant:
   # env: CT_TENANT_LABEL
   label: tenant
 
-  # List of labels examined for tenant information. If set takes precedent over `label`
-  # env: CT_TENANT_LABEL_LIST
+  # List of labels examined for tenant information. If set takes precedent over `label`.
+  # The first label of the list that is present is used.
+  # env: CT_TENANT_LABEL_LIST (comma-separated)
   label_list:
     - tenant
     - other_tenant
