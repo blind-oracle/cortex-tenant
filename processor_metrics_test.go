@@ -1,44 +1,18 @@
 package main
 
 import (
-	"net"
-	"net/http"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/golang/snappy"
-	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	fh "github.com/valyala/fasthttp"
-	fhu "github.com/valyala/fasthttp/fasthttputil"
 )
 
-const (
-	testConfig = `listen: 0.0.0.0:8080
-listen_pprof: 0.0.0.0:7008
-
-target: http://127.0.0.1:9091/receive
-target_loki: http://127.0.0.1:3100/loki/api/v1/push
-log_level: debug
-timeout: 50ms
-timeout_shutdown: 100ms
-
-max_conns_per_host: 64
-
-tenant:
-  label_remove: false
-  default: default
-  label_list:
-    - "__tenant__"
-    - "__foo__"
-    - "__bar__"
-`
-	testConfigWithValues = `listen: 0.0.0.0:8080
+const testConfigWithPrefix = `listen: 0.0.0.0:8080
 listen_pprof: 0.0.0.0:7008
 
 target: http://127.0.0.1:9091/receive
@@ -55,423 +29,317 @@ tenant:
     - "__foo__"
     - "__bar__"
 `
-)
 
-var (
-	smpl1 = prompb.Sample{
-		Value:     123,
-		Timestamp: 456,
+// Creates a processor from the base test config, changed by the optional setup function.
+func createProcessor(t *testing.T, setup func(*config)) *processor {
+	t.Helper()
+
+	cfg := loadTestConfig(t, baseTestConfig)
+	if setup != nil {
+		setup(cfg)
 	}
 
-	smpl2 = prompb.Sample{
-		Value:     789,
-		Timestamp: 101112,
-	}
+	p, err := newProcessor(*cfg)
+	require.NoError(t, err)
 
-	testTS1 = prompb.TimeSeries{
-		Labels: []prompb.Label{
-			{
-				Name:  "__tenant__",
-				Value: "foobar",
-			},
-		},
-
-		Samples: []prompb.Sample{
-			smpl1,
-		},
-	}
-
-	testTS2 = prompb.TimeSeries{
-		Labels: []prompb.Label{
-			{
-				Name:  "__tenant__",
-				Value: "foobaz",
-			},
-		},
-
-		Samples: []prompb.Sample{
-			smpl2,
-		},
-	}
-
-	testTS3 = prompb.TimeSeries{
-		Labels: []prompb.Label{
-			{
-				Name:  "__tenantXXX",
-				Value: "foobaz",
-			},
-		},
-	}
-
-	testTS4 = prompb.TimeSeries{
-		Labels: []prompb.Label{
-			{
-				Name:  "__tenant__",
-				Value: "foobaz",
-			},
-		},
-
-		Samples: []prompb.Sample{
-			smpl2,
-		},
-	}
-
-	testWRQ = &prompb.WriteRequest{
-		Timeseries: []prompb.TimeSeries{
-			testTS1,
-			testTS2,
-		},
-	}
-
-	testWRQ1 = &prompb.WriteRequest{
-		Timeseries: []prompb.TimeSeries{
-			testTS1,
-		},
-	}
-
-	testWRQ2 = &prompb.WriteRequest{
-		Timeseries: []prompb.TimeSeries{
-			testTS2,
-		},
-	}
-
-	testWRQ3 = &prompb.WriteRequest{}
-	testWRQ4 = &prompb.WriteRequest{
-		Metadata: []prompb.MetricMetadata{
-			{
-				MetricFamilyName: "foobar",
-			},
-		},
-	}
-)
-
-func getConfig(contents string) (*config, error) {
-	err := os.WriteFile("config_test.yml", []byte(contents), 0o666)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg, err := configLoad("config_test.yml")
-	if err != nil {
-		return nil, err
-	}
-
-	if err = os.Remove("config_test.yml"); err != nil {
-		return nil, err
-	}
-
-	return cfg, nil
+	return p
 }
 
-func createProcessor() (*processor, error) {
-	cfg, err := getConfig(testConfig)
-	if err != nil {
-		return nil, err
+// Returns the label names of a timeseries, in order.
+func labelNames(ts prompb.TimeSeries) (names []string) {
+	for _, l := range ts.Labels {
+		names = append(names, l.Name)
 	}
 
-	return newProcessor(*cfg)
-}
-
-func sinkHandlerError(ctx *fh.RequestCtx) {
-	ctx.Error("Some error", fh.StatusInternalServerError)
-}
-
-func sinkHandler(ctx *fh.RequestCtx) {
-	reqBuf, err := snappy.Decode(nil, ctx.Request.Body())
-	if err != nil {
-		ctx.Error(err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var req prompb.WriteRequest
-	if err := req.Unmarshal(reqBuf); err != nil {
-		ctx.Error(err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	ctx.WriteString("Ok")
+	return names
 }
 
 func Test_config(t *testing.T) {
 	cfg, err := configLoad("config.yml")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, 10, cfg.Concurrency)
 }
 
 // Check if Prefix empty by default
 func Test_config_is_prefix_empty_by_default(t *testing.T) {
 	cfg, err := configLoad("config.yml")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, "", cfg.Tenant.Prefix)
 }
 
-// Check if Prefix empty by default
+// Check if Prefix empty if not set
 func Test_config_is_prefix_empty_if_not_set(t *testing.T) {
-	cfg, err := getConfig(testConfig)
-	assert.Nil(t, err)
+	cfg := loadTestConfig(t, baseTestConfig)
 	assert.Equal(t, "", cfg.Tenant.Prefix)
 }
 
 // Check if Prefix filled with value
 func Test_config_is_prefix_filled(t *testing.T) {
-	cfg, err := getConfig(testConfigWithValues)
-	assert.Nil(t, err)
+	cfg := loadTestConfig(t, testConfigWithPrefix)
 	assert.Equal(t, "foobar-", cfg.Tenant.Prefix)
 }
 
-// Tests that the default targets are valid, and that targets must be http(s) URLs
-func Test_config_targets(t *testing.T) {
-	cfg, err := configLoad("")
-	require.NoError(t, err)
-	assert.Equal(t, defaultTarget, cfg.Target)
-	assert.Equal(t, defaultTargetLoki, cfg.TargetLoki)
-
-	for _, c := range []string{"target: 127.0.0.1:9090\n", "target: ftp://cortex\n", "target_loki: http://\n"} {
-		path := filepath.Join(t.TempDir(), "config.yml")
-		require.NoError(t, os.WriteFile(path, []byte(c), 0o600))
-
-		_, err := configLoad(path)
-		assert.ErrorContains(t, err, "invalid target", c)
-	}
-}
-
 func Test_request_headers(t *testing.T) {
-	cfg, err := getConfig(testConfig)
-	assert.Nil(t, err)
-
-	p, _ := newProcessor(*cfg)
+	p := createProcessor(t, nil)
 
 	req := fh.AcquireRequest()
-	clientIP, _ := net.ResolveIPAddr("ip", "1.1.1.1")
-	reqID, _ := uuid.NewRandom()
-	p.fillRequestHeaders(clientIP, reqID, "my-tenant", req)
+	defer fh.ReleaseRequest(req)
+
+	reqID := getUUID(t)
+	p.fillRequestHeaders(getClientIP(), reqID, "my-tenant", req)
 
 	assert.Equal(t, "snappy", string(req.Header.Peek("Content-Encoding")))
+	assert.Equal(t, "application/x-protobuf", string(req.Header.Peek("Content-Type")))
 	assert.Equal(t, "my-tenant", string(req.Header.Peek("X-Scope-OrgID")))
+	assert.Equal(t, "10.10.10.1", string(req.Header.Peek("X-Cortex-Tenant-Client")))
+	assert.Equal(t, reqID.String(), string(req.Header.Peek("X-Cortex-Tenant-ReqID")))
 }
 
+// Tests the request flow end to end, including upstream errors and bad requests
 func Test_handle(t *testing.T) {
-	cfg, err := getConfig(testConfig)
-	assert.Nil(t, err)
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.LabelRemove = true
+	})
 
-	cfg.pipeIn = fhu.NewInmemoryListener()
-	cfg.pipeOut = fhu.NewInmemoryListener()
-	cfg.Tenant.LabelRemove = true
+	body := promSeriesBody(t,
+		series("__tenant__", "foobar", "job", "a"),
+		series("__tenant__", "foobaz", "job", "b"),
+	)
 
-	p, _ := newProcessor(*cfg)
-	err = p.run()
-	assert.Nil(t, err)
+	// Upstream error is passed back
+	e.up.setStatus("foobar", fh.StatusInternalServerError)
+	r := e.request(t, fh.MethodPost, "/push", body)
+	assert.Equal(t, fh.StatusInternalServerError, r.code)
+	assert.Equal(t, "error for foobar", r.body)
 
-	wrq1, err := p.marshalPromWrite(testWRQ)
-	assert.Nil(t, err)
+	// Success
+	e.up.setStatus("foobar", fh.StatusOK)
+	r = e.request(t, fh.MethodPost, "/push", body)
+	assert.Equal(t, fh.StatusOK, r.code)
+	assert.Equal(t, "Ok", r.body)
 
-	wrq3, err := p.marshalPromWrite(testWRQ3)
-	assert.Nil(t, err)
+	// No timeseries and no metadata
+	r = e.request(t, fh.MethodPost, "/push", promWriteBody(t, &prompb.WriteRequest{}))
+	assert.Equal(t, fh.StatusBadRequest, r.code)
 
-	wrq4, err := p.marshalPromWrite(testWRQ4)
-	assert.Nil(t, err)
+	// Not Snappy
+	r = e.request(t, fh.MethodPost, "/push", []byte("foobar"))
+	assert.Equal(t, fh.StatusBadRequest, r.code)
 
-	s := &fh.Server{
-		Handler: sinkHandlerError,
+	// Not protobuf
+	r = e.request(t, fh.MethodPost, "/push", snappy.Encode(nil, []byte("foobar")))
+	assert.Equal(t, fh.StatusBadRequest, r.code)
+}
+
+// Tests that timeseries are split by tenant, and each tenant gets its own request
+func Test_handle_fanOut(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t,
+		series("__tenant__", "a", "job", "1"),
+		series("__tenant__", "b", "job", "2"),
+		series("__tenant__", "a", "job", "3"),
+		series("job", "4"),
+	))
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	require.Len(t, reqs, 3)
+
+	jobs := func(tenant string) (out []string) {
+		for _, ts := range decodePromWrite(t, reqs[tenant].body).Timeseries {
+			for _, l := range ts.Labels {
+				if l.Name == "job" {
+					out = append(out, l.Value)
+				}
+			}
+		}
+		return out
 	}
-	// client.Do behaviour changed in https://github.com/valyala/fasthttp/pull/1346
-	// Don't run requests in a separate Goroutine anymore.
-	go s.Serve(cfg.pipeOut)
 
-	c := &fh.Client{
-		Dial: func(a string) (net.Conn, error) {
-			return cfg.pipeIn.Dial()
-		},
-	}
+	assert.Equal(t, []string{"1", "3"}, jobs("a"))
+	assert.Equal(t, []string{"2"}, jobs("b"))
+	assert.Equal(t, []string{"4"}, jobs("default"))
 
-	// Connection failed
-	req := fh.AcquireRequest()
-	resp := fh.AcquireResponse()
+	// The tenant label is kept by default
+	assert.Equal(t, []string{"__tenant__", "job"}, labelNames(decodePromWrite(t, reqs["a"].body).Timeseries[0]))
+}
 
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(wrq1)
+// Tests that the tenant label is removed, and the order of other labels is kept
+func Test_handle_labelRemove(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.LabelRemove = true
+	})
 
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t,
+		series("__name__", "up", "__tenant__", "a", "instance", "x", "job", "y"),
+	))
+	require.Equal(t, fh.StatusOK, r.code, r.body)
 
-	assert.Equal(t, 500, resp.StatusCode())
-
-	s.Handler = sinkHandler
-	// Success 1
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(wrq1)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 200, resp.StatusCode())
-	assert.Equal(t, "Ok", string(resp.Body()))
-
-	// Success 2
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(wrq4)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 200, resp.StatusCode())
-
-	// Error 0
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(wrq3)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 400, resp.StatusCode())
-
-	// Error 1
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody([]byte("foobar"))
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 400, resp.StatusCode())
-
-	// Error 2
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(snappy.Encode(nil, []byte("foobar")))
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 400, resp.StatusCode())
-
-	// Error 3
-	s.Handler = sinkHandlerError
-
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/push")
-	req.SetBody(wrq1)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 500, resp.StatusCode())
-
-	// Close
-	go p.close()
-	time.Sleep(30 * time.Millisecond)
-
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("GET")
-	req.SetRequestURI("http://127.0.0.1/alive")
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 503, resp.StatusCode())
+	wr := decodePromWrite(t, e.up.byTenant(t)["a"].body)
+	require.Len(t, wr.Timeseries, 1)
+	assert.Equal(t, []string{"__name__", "instance", "job"}, labelNames(wr.Timeseries[0]))
+	assert.Equal(t, []prompb.Sample{{Value: 1, Timestamp: 1000}}, wr.Timeseries[0].Samples)
 }
 
 func Test_processTimeseries(t *testing.T) {
-	cfg, err := getConfig(testConfig)
-	assert.Nil(t, err)
-	cfg.Tenant.LabelRemove = true
+	p := createProcessor(t, func(cfg *config) {
+		cfg.Tenant.LabelRemove = true
+	})
 
-	p, _ := newProcessor(*cfg)
-	assert.Nil(t, err)
-
-	ten, err := p.processTimeseries(&testTS4)
-	assert.Nil(t, err)
+	ts := series("__tenant__", "foobaz")
+	ten, err := p.processTimeseries(&ts)
+	require.NoError(t, err)
 	assert.Equal(t, "foobaz", ten)
+	assert.Empty(t, ts.Labels)
 
-	ten, err = p.processTimeseries(&testTS3)
-	assert.Nil(t, err)
+	ts = series("__tenantXXX", "foobaz")
+	ten, err = p.processTimeseries(&ts)
+	require.NoError(t, err)
 	assert.Equal(t, "default", ten)
+	assert.Len(t, ts.Labels, 1)
 
-	cfg.Tenant.Default = ""
-	p, _ = newProcessor(*cfg)
-	assert.Nil(t, err)
+	p = createProcessor(t, func(cfg *config) {
+		cfg.Tenant.Default = ""
+	})
 
-	_, err = p.processTimeseries(&testTS3)
-	assert.NotNil(t, err)
+	_, err = p.processTimeseries(&ts)
+	assert.ErrorContains(t, err, "not found")
+}
+
+// Tests the configured tenant prefix, and the prefix taken from the source tenant header
+func Test_handle_tenantPrefix(t *testing.T) {
+	body := promSeriesBody(t, series("__tenant__", "a"))
+
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.Prefix = "pfx-"
+	})
+	r := e.request(t, fh.MethodPost, "/push", body, "X-Scope-OrgID", "src")
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+	assert.Contains(t, e.up.byTenant(t), "pfx-a")
+
+	e = newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.Prefix = "pfx-"
+		cfg.Tenant.PrefixPreferSource = true
+	})
+
+	r = e.request(t, fh.MethodPost, "/push", body, "X-Scope-OrgID", "src")
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	// Without the source header the configured prefix is used
+	r = e.request(t, fh.MethodPost, "/push", body)
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	assert.Contains(t, reqs, "src-a")
+	assert.Contains(t, reqs, "pfx-a")
+}
+
+// Tests that the highest upstream status code is passed back with its body
+func Test_handle_maxStatusCode(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.up.setStatus("a", fh.StatusTooManyRequests)
+	e.up.setStatus("b", fh.StatusBadRequest)
+
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t,
+		series("__tenant__", "a"),
+		series("__tenant__", "b"),
+		series("__tenant__", "c"),
+	))
+
+	assert.Equal(t, fh.StatusTooManyRequests, r.code)
+	assert.Equal(t, "error for a", r.body)
+	assert.Len(t, e.up.requests(), 3)
+}
+
+// Tests that a failing upstream results in a 500, and that the error metrics are recorded
+func Test_handle_upstreamUnreachable(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.stopUpstream()
+
+	tenant := "unreachable-" + t.Name()
+	before := testutil.ToFloat64(metricTimeseriesRequestErrors.WithLabelValues(tenant))
+
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t, series("__tenant__", tenant)))
+	assert.Equal(t, fh.StatusInternalServerError, r.code)
+
+	assert.Equal(t, before+1, testutil.ToFloat64(metricTimeseriesRequestErrors.WithLabelValues(tenant)))
+}
+
+// Tests that the egress basic auth header is sent upstream
+func Test_handle_egressAuth(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Auth.Egress.Username = "user"
+		cfg.Auth.Egress.Password = "pass"
+	})
+
+	r := e.request(t, fh.MethodPost, "/push", promSeriesBody(t, series("__tenant__", "a")))
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+	assert.Equal(t, "Basic dXNlcjpwYXNz", e.up.byTenant(t)["a"].authorization)
 }
 
 func Test_marshalPromWrite(t *testing.T) {
-	p, err := createProcessor()
-	assert.Nil(t, err)
+	p := createProcessor(t, nil)
 
-	_, err = p.unmarshalPromWrite([]byte{0xFF})
-	assert.NotNil(t, err)
+	_, err := p.unmarshalPromWrite([]byte{0xFF})
+	assert.Error(t, err)
 
 	_, err = p.unmarshalPromWrite(snappy.Encode(nil, []byte{0xFF}))
-	assert.NotNil(t, err)
+	assert.Error(t, err)
 
-	//buf := make([]byte, 1024)
-	buf, err := p.marshalPromWrite(testWRQ)
-	assert.Nil(t, err)
-
-	wrq, err := p.unmarshalPromWrite(buf)
-	assert.Nil(t, err)
-
-	assert.Equal(t, testTS1, wrq.Timeseries[0])
-	assert.Equal(t, testTS2, wrq.Timeseries[1])
-}
-
-func Test_createWriteRequests(t *testing.T) {
-	p, err := createProcessor()
-	assert.Nil(t, err)
-
-	m, err := p.createWriteRequests(testWRQ)
-	assert.Nil(t, err)
-
-	mExp := map[string]func() ([]byte, error){
-		"foobar": func() ([]byte, error) {
-			return p.marshalPromWrite(testWRQ1)
-		},
-		"foobaz": func() ([]byte, error) {
-			return p.marshalPromWrite(testWRQ2)
+	wrIn := &prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			series("__tenant__", "foobar"),
+			series("__tenant__", "foobaz"),
 		},
 	}
 
-	for k, v := range mExp {
-		v2, ok := m[k]
-		assert.True(t, ok)
-		vVal, vErr := v()
-		v2Val, v2Err := v2()
-		assert.Equal(t, vVal, v2Val)
-		assert.Equal(t, vErr, v2Err)
+	buf, err := p.marshalPromWrite(wrIn)
+	require.NoError(t, err)
+
+	wrq, err := p.unmarshalPromWrite(buf)
+	require.NoError(t, err)
+	assert.Equal(t, wrIn.Timeseries, wrq.Timeseries)
+}
+
+func Test_createWriteRequests(t *testing.T) {
+	p := createProcessor(t, nil)
+
+	ts1 := series("__tenant__", "foobar")
+	ts2 := series("__tenant__", "foobaz")
+
+	m, err := p.createWriteRequests(&prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{ts1, ts2},
+	})
+	require.NoError(t, err)
+	require.Len(t, m, 2)
+
+	for tenant, ts := range map[string]prompb.TimeSeries{"foobar": ts1, "foobaz": ts2} {
+		bodyFunc, ok := m[tenant]
+		require.True(t, ok, tenant)
+
+		got, err := bodyFunc()
+		require.NoError(t, err)
+
+		want, err := p.marshalPromWrite(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{ts}})
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
 	}
 }
 
 func Benchmark_marshal(b *testing.B) {
-	p, _ := createProcessor()
+	p, err := newProcessor(config{})
+	require.NoError(b, err)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		buf, _ := p.marshalPromWrite(testWRQ)
+	wr := &prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			series("__tenant__", "foobar"),
+			series("__tenant__", "foobaz"),
+		},
+	}
+
+	for b.Loop() {
+		buf, _ := p.marshalPromWrite(wr)
 		_, _ = p.unmarshalPromWrite(buf)
 	}
 }
@@ -504,5 +372,4 @@ func TestRemoveOrdered(t *testing.T) {
 			Value: "ddd",
 		},
 	}, l)
-
 }

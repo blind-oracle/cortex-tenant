@@ -1,53 +1,24 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
-	"encoding/pem"
-	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	fh "github.com/valyala/fasthttp"
 	fhu "github.com/valyala/fasthttp/fasthttputil"
 )
-
-// Gets a random UUID for testing.
-//
-// Fails the test immediately if the UUID fails to generate.
-func getUUID(t *testing.T) uuid.UUID {
-	id, err := uuid.NewRandom()
-	require.NoError(t, err)
-
-	return id
-}
-
-// Gets a net.Addr for testing.
-func getClientIP() net.Addr {
-	return &net.IPAddr{
-		IP: net.IPv4(10, 10, 10, 1),
-	}
-}
-
-// An empty body callback function
-//
-// Used to allow us to call send() even though we do not care about the body
-// contents at all.
-func emptyBodyFunc() ([]byte, error) {
-	return nil, nil
-}
 
 // Runs a config test
 //
@@ -56,7 +27,7 @@ func emptyBodyFunc() ([]byte, error) {
 //
 // handler is the mock callback handler for the upstream server. Most assertions
 // are expected to happen in this.
-func runConfigTest(t *testing.T, cfgSetup func(*config), handler fh.RequestHandler) {
+func runConfigTest(t *testing.T, cfgSetup func(*config), handler fh.RequestHandler) result {
 	cfg := config{}
 	cfg.Tenant.Header = "X-Scope-OrgID"
 	cfg.Timeout = 10 * time.Second
@@ -79,9 +50,12 @@ func runConfigTest(t *testing.T, cfgSetup func(*config), handler fh.RequestHandl
 	}
 
 	go s.Serve(cfg.pipeOut)
+	t.Cleanup(func() { _ = s.Shutdown() })
 
 	result := p.send("http://test/push", getClientIP(), getUUID(t), "", emptyBodyFunc)
 	require.NoError(t, result.err)
+
+	return result
 }
 
 // Tests that when username is not set, no auth header is sent
@@ -104,7 +78,7 @@ func Test_NoAuthHeader(t *testing.T) {
 // is sent
 func Test_AuthHeader(t *testing.T) {
 	username := "foo"
-	password := "bar"
+	password := "bar:baz"
 
 	runConfigTest(
 		t,
@@ -143,77 +117,28 @@ func Test_AuthHeader(t *testing.T) {
 // fails with an error
 func Test_CABundleFileFail(t *testing.T) {
 	cfg := config{}
-	cfg.Auth.Egress.TlsConfig.CaBundleFile = "file_does_not_exist.crt"
+	cfg.Auth.Egress.TlsConfig.CaBundleFile = filepath.Join(t.TempDir(), "file_does_not_exist.crt")
 
 	_, err := newProcessor(cfg)
 	require.Error(t, err)
 }
 
-// Signs the given certificate after adding some sensible required
-// values
-func signCert(t *testing.T, cert, parent *x509.Certificate, pubKey, caPriv any) []byte {
-	cert.NotBefore = time.Now().UTC()
-	cert.NotAfter = time.Now().Add(5 * time.Minute).UTC()
-	cert.BasicConstraintsValid = true
-
-	signed, err := x509.CreateCertificate(rand.Reader, cert, parent, pubKey, caPriv)
-	require.NoError(t, err)
-
-	return signed
-}
-
-// Generates a private key pair for testing
-func makePrivateKey(t *testing.T) (any, any) {
-	pubKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-
-	return pubKey, privateKey
-}
-
-// Generates a self signed CA for testing
-func generateCA(t *testing.T, cn string) ([]byte, any) {
-	cert := x509.Certificate{
-		Subject: pkix.Name{
-			CommonName: cn,
-		},
-		IsCA: true,
-	}
-	pubKey, privateKey := makePrivateKey(t)
-
-	return signCert(t, &cert, &cert, pubKey, privateKey), privateKey
-}
-
-// Generates a self signed CA and writes it to the given writer
-//
-// It returns the string representation of the subject
-func generateAndWriteCA(t *testing.T, w io.Writer, cn string) string {
-	signed, _ := generateCA(t, cn)
-
-	require.NoError(t, pem.Encode(w, &pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: signed,
-	}))
-
-	return "CN=" + cn
-}
-
 // Tests that when a CA Bundle file is given its certs are loaded into the client
 // used by the processor
 func Test_CABundleFile(t *testing.T) {
-	t.Cleanup(func() {
-		os.Remove("/tmp/test_ca.crt")
-	})
+	caFile := filepath.Join(t.TempDir(), "test_ca.crt")
 
 	cfg := config{}
-	cfg.Auth.Egress.TlsConfig.CaBundleFile = "/tmp/test_ca.crt"
+	cfg.Auth.Egress.TlsConfig.CaBundleFile = caFile
 
-	f, err := os.Create("/tmp/test_ca.crt")
+	f, err := os.Create(caFile)
 	require.NoError(t, err)
 
 	generatedSubjects := []string{
 		generateAndWriteCA(t, f, "Test 1"),
 		generateAndWriteCA(t, f, "Test 2"),
 	}
+	require.NoError(t, f.Close())
 
 	p, err := newProcessor(cfg)
 	require.NoError(t, err)
@@ -221,6 +146,7 @@ func Test_CABundleFile(t *testing.T) {
 	pool := p.cli.TLSConfig.RootCAs
 	require.NotNil(t, pool)
 
+	//nolint:staticcheck // Subjects is fine for a pool built from PEM
 	foundSubjects := pool.Subjects()
 	require.Len(t, foundSubjects, len(generatedSubjects))
 
@@ -228,7 +154,8 @@ func Test_CABundleFile(t *testing.T) {
 		// CertPool.Subjects() returns the encoded byte slice subjects.
 		// We need to decode them to meaningfully compare they are correct.
 		rdnSeq := pkix.RDNSequence{}
-		asn1.Unmarshal(foundSubject, &rdnSeq)
+		_, err := asn1.Unmarshal(foundSubject, &rdnSeq)
+		require.NoError(t, err)
 
 		require.Equal(t, generatedSubjects[i], rdnSeq.String())
 	}
@@ -256,7 +183,7 @@ func Test_NoCABundleFile(t *testing.T) {
 func runProcessor(t *testing.T, p *processor) {
 	require.NoError(t, p.run())
 	t.Cleanup(func() {
-		p.close()
+		_ = p.close()
 	})
 }
 
@@ -291,56 +218,15 @@ func Test_NoTls(t *testing.T) {
 	require.Error(t, c.Do(req, nil))
 }
 
-// Makes and write a PEM block to a given file
-func makeAndWrite(t *testing.T, name, pemType string, content []byte) {
-	f, err := os.Create(name)
-	require.NoError(t, err)
-
-	t.Cleanup(func() {
-		os.Remove(name)
-	})
-
-	require.NoError(t, pem.Encode(f, &pem.Block{
-		Type:  pemType,
-		Bytes: content,
-	}))
-	f.Close()
-}
-
-// Creates a cert and key for the "test" service, signed by the given CA
-func makeCertKeyPair(t *testing.T, ca *x509.Certificate, caPriv any) {
-	cert := x509.Certificate{
-		Subject: pkix.Name{
-			CommonName: "test",
-		},
-		DNSNames: []string{"test"},
-	}
-	pubKey, privateKey := makePrivateKey(t)
-
-	makeAndWrite(t,
-		"/tmp/tls.crt",
-		"CERTIFICATE",
-		signCert(t, &cert, ca, pubKey, caPriv),
-	)
-
-	marshalledKey, err := x509.MarshalPKCS8PrivateKey(privateKey)
-	require.NoError(t, err)
-	makeAndWrite(t, "/tmp/tls.key", "PRIVATE KEY", marshalledKey)
-}
-
 // Tests that when CertFile / KeyFile are specified, the server listens
 // using TLS
 func Test_Tls(t *testing.T) {
-	signed, privateKey := generateCA(t, "Test CA")
-
-	ca, err := x509.ParseCertificate(signed)
-	require.NoError(t, err)
-
-	makeCertKeyPair(t, ca, privateKey)
+	ca, privateKey := generateParsedCA(t, "Test CA")
+	certFile, keyFile := makeCertKeyPair(t, ca, privateKey)
 
 	cfg := config{}
-	cfg.Auth.Ingress.TlsConfig.CertFile = "/tmp/tls.crt"
-	cfg.Auth.Ingress.TlsConfig.KeyFile = "/tmp/tls.key"
+	cfg.Auth.Ingress.TlsConfig.CertFile = certFile
+	cfg.Auth.Ingress.TlsConfig.KeyFile = keyFile
 	cfg.pipeIn = fhu.NewInmemoryListener()
 
 	p, err := newProcessor(cfg)
@@ -370,10 +256,25 @@ func Test_Tls(t *testing.T) {
 }
 
 func Test_TlsFail(t *testing.T) {
+	dir := t.TempDir()
+
 	cfg := config{}
-	cfg.Auth.Ingress.TlsConfig.CertFile = "file_does_not_exist.crt"
-	cfg.Auth.Ingress.TlsConfig.KeyFile = "file_does_not_exist.key"
+	cfg.Auth.Ingress.TlsConfig.CertFile = filepath.Join(dir, "file_does_not_exist.crt")
+	cfg.Auth.Ingress.TlsConfig.KeyFile = filepath.Join(dir, "file_does_not_exist.key")
 
 	_, err := newProcessor(cfg)
 	require.Error(t, err)
+}
+
+// Tests that /alive reports 503 while shutting down
+func Test_AliveShuttingDown(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.TimeoutShutdown = 500 * time.Millisecond
+	})
+
+	go func() { _ = e.p.close() }()
+
+	require.Eventually(t, func() bool {
+		return e.request(t, fh.MethodGet, "/alive", nil).code == fh.StatusServiceUnavailable
+	}, 400*time.Millisecond, 10*time.Millisecond)
 }

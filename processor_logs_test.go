@@ -1,354 +1,261 @@
 package main
 
 import (
-	"net"
-	"net/http"
+	"bytes"
+	"compress/gzip"
 	"testing"
 	"time"
 
 	"github.com/golang/snappy"
 	"github.com/grafana/loki/pkg/push"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	fh "github.com/valyala/fasthttp"
-	fhu "github.com/valyala/fasthttp/fasthttputil"
 )
 
-const (
-	testLokiConfig = `listen: 0.0.0.0:8080
-listen_pprof: 0.0.0.0:7008
+var lokiProtoHeaders = []string{"Content-Type", "application/x-protobuf", "Content-Encoding", "snappy"}
 
-target: http://127.0.0.1:9091/receive
-target_loki: http://127.0.0.1:3100/loki/api/v1/push
-log_level: debug
-timeout: 50ms
-timeout_shutdown: 100ms
+func gzipBytes(t *testing.T, b []byte) []byte {
+	t.Helper()
 
-max_conns_per_host: 64
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, err := w.Write(b)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
 
-tenant:
-  label_remove: false
-  default: default
-  label_list:
-    - "__tenant__"
-    - "__foo__"
-    - "__bar__"
-`
-)
-
-var (
-	entry1 = push.Entry{
-		Timestamp: time.Now().UTC(),
-		Line:      "Hello world",
-		Parsed: []push.LabelAdapter{
-			{
-				Name:  "__tenant__",
-				Value: "foobar",
-			},
-		},
-	}
-
-	entry2 = push.Entry{
-		Timestamp: time.Now().UTC(),
-		Line:      "Hello world",
-		StructuredMetadata: []push.LabelAdapter{
-			{
-				Name:  "__tenantXXX",
-				Value: "foobaz",
-			},
-		},
-	}
-
-	entry3 = push.Entry{
-		Timestamp: time.Now().UTC(),
-		Line:      "Hello world",
-		StructuredMetadata: []push.LabelAdapter{
-			{
-				Name:  "__tenant__",
-				Value: "foobaz",
-			},
-		},
-	}
-
-	testStream1 = push.Stream{
-		Entries: []push.Entry{
-			entry1,
-		},
-		Labels: `{app="myapp",__tenant__="foobar"}`,
-		Hash:   1234,
-	}
-
-	testStream2 = push.Stream{
-		Entries: []push.Entry{
-			entry2,
-		},
-		Labels: `{app="myapp",__tenantXXX="foobaz"}`,
-		Hash:   9012,
-	}
-
-	testStream3 = push.Stream{
-		Entries: []push.Entry{
-			entry3,
-		},
-		Labels: `{app="myapp",__tenant__="foobaz"}`,
-		Hash:   5678,
-	}
-
-	testPRQ = &push.PushRequest{
-		Streams: []push.Stream{
-			testStream1,
-			testStream3,
-		},
-	}
-
-	testPRQ1 = &push.PushRequest{
-		Streams: []push.Stream{
-			testStream1,
-		},
-	}
-
-	testPRQ2 = &push.PushRequest{
-		Streams: []push.Stream{
-			testStream3,
-		},
-	}
-
-	testPRQ3 = &push.PushRequest{}
-)
-
-func sinkHandlerLogs(ctx *fh.RequestCtx) {
-	reqBuf, err := snappy.Decode(nil, ctx.Request.Body())
-	if err != nil {
-		ctx.Error(err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var req push.PushRequest
-	if err := req.Unmarshal(reqBuf); err != nil {
-		ctx.Error(err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	ctx.WriteString("Ok")
+	return buf.Bytes()
 }
 
+// Returns the lines of all entries of all streams of a push request.
+func lokiLines(req *push.PushRequest) (lines []string) {
+	for _, s := range req.Streams {
+		for _, e := range s.Entries {
+			lines = append(lines, e.Line)
+		}
+	}
+
+	return lines
+}
+
+// Tests the request flow end to end, including upstream errors and bad requests
 func Test_handle_logs(t *testing.T) {
-	cfg, err := getConfig(testLokiConfig)
-	assert.Nil(t, err)
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.LabelRemove = true
+	})
 
-	cfg.pipeIn = fhu.NewInmemoryListener()
-	cfg.pipeOut = fhu.NewInmemoryListener()
-	cfg.Tenant.LabelRemove = true
+	body := lokiPushBody(t,
+		lokiStream(`{app="myapp",__tenant__="foobar"}`, lokiEntry("line 1")),
+		lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("line 2")),
+	)
 
-	p, _ := newProcessor(*cfg)
-	err = p.run()
-	assert.Nil(t, err)
+	// Upstream error is passed back
+	e.up.setStatus("foobar", fh.StatusInternalServerError)
+	r := e.request(t, fh.MethodPost, "/loki/push", body, lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusInternalServerError, r.code)
 
-	wrq1, err := p.marshalLokiPush(testPRQ)
-	assert.Nil(t, err)
+	// Success
+	e.up.setStatus("foobar", fh.StatusOK)
+	r = e.request(t, fh.MethodPost, "/loki/push", body, lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusOK, r.code)
+	assert.Equal(t, "Ok", r.body)
 
-	wrq3, err := p.marshalLokiPush(testPRQ3)
-	assert.Nil(t, err)
+	// No streams
+	r = e.request(t, fh.MethodPost, "/loki/push", lokiPushBody(t), lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusUnprocessableEntity, r.code)
 
-	s := &fh.Server{
-		Handler: sinkHandlerError,
+	// Not Snappy
+	r = e.request(t, fh.MethodPost, "/loki/push", []byte("foobar"), lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusBadRequest, r.code)
+
+	// Not protobuf
+	r = e.request(t, fh.MethodPost, "/loki/push", snappy.Encode(nil, []byte("foobar")), lokiProtoHeaders...)
+	assert.Equal(t, fh.StatusBadRequest, r.code)
+}
+
+// Tests that streams are split by tenant, and the stream labels are kept as is
+func Test_handle_logs_fanOut(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	r := e.request(t, fh.MethodPost, "/loki/push", lokiPushBody(t,
+		lokiStream(`{app="x", __tenant__="a"}`, lokiEntry("1"), lokiEntry("2")),
+		lokiStream(`{app="y", __tenant__="b"}`, lokiEntry("3")),
+		lokiStream(`{app="z"}`, lokiEntry("4")),
+	), lokiProtoHeaders...)
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	require.Len(t, reqs, 3)
+
+	a := decodeLokiPush(t, reqs["a"].body)
+	require.Len(t, a.Streams, 1)
+	assert.Equal(t, `{app="x", __tenant__="a"}`, a.Streams[0].Labels)
+	assert.Equal(t, []string{"1", "2"}, lokiLines(a))
+
+	assert.Equal(t, []string{"3"}, lokiLines(decodeLokiPush(t, reqs["b"].body)))
+	assert.Equal(t, []string{"4"}, lokiLines(decodeLokiPush(t, reqs["default"].body)))
+}
+
+// Tests the supported body formats: protobuf and JSON, with the different encodings
+func Test_handle_logs_formats(t *testing.T) {
+	jsonBody := []byte(`{"streams": [{
+		"stream": {"__tenant__": "a", "app": "x"},
+		"values": [["1700000000000000000", "json line", {"trace_id": "123"}]]
+	}]}`)
+
+	protoBody := lokiPushBody(t, lokiStream(`{__tenant__="a", app="x"}`, lokiEntry("proto line")))
+	protoRaw, err := snappy.Decode(nil, protoBody)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		body    []byte
+		headers []string
+		line    string
+	}{
+		"protobuf, snappy":         {protoBody, lokiProtoHeaders, "proto line"},
+		"protobuf, implied snappy": {protoBody, []string{"Content-Type", "application/x-protobuf"}, "proto line"},
+		"protobuf, gzip":           {gzipBytes(t, protoRaw), []string{"Content-Type", "application/x-protobuf", "Content-Encoding", "gzip"}, "proto line"},
+		"json, no encoding":        {jsonBody, []string{"Content-Type", "application/json"}, "json line"},
+		"json with charset":        {jsonBody, []string{"Content-Type", "application/json; charset=utf-8"}, "json line"},
+		"json, gzip":               {gzipBytes(t, jsonBody), []string{"Content-Type", "application/json", "Content-Encoding", "gzip"}, "json line"},
+		"json, snappy":             {snappy.Encode(nil, jsonBody), []string{"Content-Type", "application/json", "Content-Encoding", "snappy"}, "json line"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+
+			r := e.request(t, fh.MethodPost, "/loki/push", tc.body, tc.headers...)
+			require.Equal(t, fh.StatusOK, r.code, r.body)
+
+			req := decodeLokiPush(t, e.up.byTenant(t)["a"].body)
+			assert.Equal(t, []string{tc.line}, lokiLines(req))
+			assert.Equal(t, time.Unix(0, 1700000000000000000).UTC(), req.Streams[0].Entries[0].Timestamp.UTC())
+		})
 	}
-	// client.Do behaviour changed in https://github.com/valyala/fasthttp/pull/1346
-	// Don't run requests in a separate Goroutine anymore.
-	go s.Serve(cfg.pipeOut)
+}
 
-	c := &fh.Client{
-		Dial: func(a string) (net.Conn, error) {
-			return cfg.pipeIn.Dial()
+// Tests that JSON structured metadata is forwarded
+func Test_handle_logs_jsonStructuredMetadata(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	r := e.request(t, fh.MethodPost, "/loki/push", []byte(`{"streams": [{
+		"stream": {"__tenant__": "a"},
+		"values": [["1", "line", {"trace_id": "123", "user": "bob"}]]
+	}]}`), "Content-Type", "application/json")
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	req := decodeLokiPush(t, e.up.byTenant(t)["a"].body)
+	assert.Equal(t, push.LabelsAdapter{{Name: "trace_id", Value: "123"}, {Name: "user", Value: "bob"}},
+		req.Streams[0].Entries[0].StructuredMetadata)
+}
+
+// Tests the errors in the request format
+func Test_handle_logs_badRequests(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	for name, tc := range map[string]struct {
+		body    []byte
+		headers []string
+		code    int
+	}{
+		"missing content type":         {[]byte(`{}`), nil, fh.StatusBadRequest},
+		"unsupported content type":     {[]byte(`{}`), []string{"Content-Type", "text/plain"}, fh.StatusBadRequest},
+		"unsupported content encoding": {[]byte(`{}`), []string{"Content-Type", "application/json", "Content-Encoding", "br"}, fh.StatusBadRequest},
+		"invalid gzip":                 {[]byte(`{}`), []string{"Content-Type", "application/json", "Content-Encoding", "gzip"}, fh.StatusBadRequest},
+		"invalid json":                 {[]byte(`{`), []string{"Content-Type", "application/json"}, fh.StatusBadRequest},
+		"numeric timestamp": {
+			[]byte(`{"streams": [{"stream": {"__tenant__": "a"}, "values": [[1, "line"]]}]}`),
+			[]string{"Content-Type", "application/json"}, fh.StatusBadRequest,
 		},
+		"invalid stream labels": {
+			lokiPushBody(t, lokiStream(`{app=`, lokiEntry("x"))),
+			lokiProtoHeaders, fh.StatusBadRequest,
+		},
+		"no entries": {
+			[]byte(`{"streams": [{"stream": {"__tenant__": "a"}, "values": []}]}`),
+			[]string{"Content-Type", "application/json"}, fh.StatusUnprocessableEntity,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := e.request(t, fh.MethodPost, "/loki/push", tc.body, tc.headers...)
+			assert.Equal(t, tc.code, r.code, r.body)
+		})
 	}
 
-	// Connection failed
-	req := fh.AcquireRequest()
-	resp := fh.AcquireResponse()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody(wrq1)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 500, resp.StatusCode())
-
-	s.Handler = sinkHandlerLogs
-	// Success 1
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody(wrq1)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 200, resp.StatusCode())
-	assert.Equal(t, "Ok", string(resp.Body()))
-
-	// Success 2
-	req.Reset()
-	resp.Reset()
-
-	// Error 0
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody(wrq3)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 422, resp.StatusCode()) // UnprocessableEntity
-
-	// Error 1
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody([]byte("foobar"))
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 400, resp.StatusCode())
-
-	// Error 2
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody(snappy.Encode(nil, []byte("foobar")))
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 400, resp.StatusCode())
-
-	// Error 3
-	s.Handler = sinkHandlerError
-
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("POST")
-	req.SetRequestURI("http://127.0.0.1/loki/push")
-	req.Header.Add("Content-Type", "application/x-protobuf")
-	req.Header.Add("Content-Encoding", "snappy")
-	req.SetBody(wrq1)
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 500, resp.StatusCode())
-
-	// Close
-	go p.close()
-	time.Sleep(30 * time.Millisecond)
-
-	req.Reset()
-	resp.Reset()
-
-	req.Header.SetMethod("GET")
-	req.SetRequestURI("http://127.0.0.1/alive")
-
-	err = c.Do(req, resp)
-	assert.Nil(t, err)
-
-	assert.Equal(t, 503, resp.StatusCode())
+	assert.Empty(t, e.up.requests())
 }
 
 func Test_processStream(t *testing.T) {
-	cfg, err := getConfig(testLokiConfig)
-	assert.Nil(t, err)
+	p := createProcessor(t, nil)
 
-	p, _ := newProcessor(*cfg)
-
-	ten, err := p.processStream(&testStream3)
-	assert.Nil(t, err)
+	s := lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("x"))
+	ten, err := p.processStream(&s)
+	require.NoError(t, err)
 	assert.Equal(t, "foobaz", ten)
 
-	ten, err = p.processStream(&testStream2)
-	assert.Nil(t, err)
+	s = lokiStream(`{app="myapp",__tenantXXX="foobaz"}`, lokiEntry("x", "__tenantXXX", "foobaz"))
+	ten, err = p.processStream(&s)
+	require.NoError(t, err)
 	assert.Equal(t, "default", ten)
 
-	cfg.Tenant.Default = ""
-	p, _ = newProcessor(*cfg)
-	assert.Nil(t, err)
+	p = createProcessor(t, func(cfg *config) {
+		cfg.Tenant.Default = ""
+	})
 
-	_, err = p.processStream(&testStream2)
-	assert.NotNil(t, err)
+	_, err = p.processStream(&s)
+	assert.Error(t, err)
 }
 
 func Test_marshalLokiPush(t *testing.T) {
-	p, err := createProcessor()
-	assert.Nil(t, err)
+	p := createProcessor(t, nil)
 
-	_, err = p.unmarshalLokiPush([]byte{0xFF})
-	assert.NotNil(t, err)
+	_, err := p.unmarshalLokiPush([]byte{0xFF})
+	assert.Error(t, err)
 
 	_, err = p.unmarshalLokiPush(snappy.Encode(nil, []byte{0xFF}))
-	assert.NotNil(t, err)
+	assert.Error(t, err)
 
-	buf, err := p.marshalLokiPush(testPRQ)
-	assert.Nil(t, err)
+	in := &push.PushRequest{Streams: []push.Stream{
+		lokiStream(`{app="myapp",__tenant__="foobar"}`, lokiEntry("1", "k", "v")),
+		lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("2")),
+	}}
+
+	buf, err := p.marshalLokiPush(in)
+	require.NoError(t, err)
 
 	buf, err = snappy.Decode(nil, buf)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 
-	wrq, err := p.unmarshalLokiPush(buf)
-	assert.Nil(t, err)
+	out, err := p.unmarshalLokiPush(buf)
+	require.NoError(t, err)
 
-	assert.Equal(t, 2, len(wrq.Streams))
-	assert.Equal(t, testStream1, wrq.Streams[0])
-	assert.Equal(t, testStream3, wrq.Streams[1])
+	require.Len(t, out.Streams, 2)
+	assert.Equal(t, lokiLines(in), lokiLines(out))
+	for i := range in.Streams {
+		assert.Equal(t, in.Streams[i].Labels, out.Streams[i].Labels)
+		assert.Equal(t, in.Streams[i].Entries[0].StructuredMetadata, out.Streams[i].Entries[0].StructuredMetadata)
+	}
 }
 
 func Test_createPushRequests(t *testing.T) {
-	p, err := createProcessor()
-	assert.Nil(t, err)
+	p := createProcessor(t, nil)
 
-	m, err := p.createPushRequests(testPRQ)
-	assert.Nil(t, err)
+	s1 := lokiStream(`{app="myapp",__tenant__="foobar"}`, lokiEntry("1"))
+	s2 := lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("2"))
 
-	mExp := map[string]func() ([]byte, error){
-		"foobar": func() ([]byte, error) {
-			return p.marshalLokiPush(testPRQ1)
-		},
-		"foobaz": func() ([]byte, error) {
-			return p.marshalLokiPush(testPRQ2)
-		},
-	}
+	m, err := p.createPushRequests(&push.PushRequest{Streams: []push.Stream{s1, s2}})
+	require.NoError(t, err)
+	require.Len(t, m, 2)
 
-	for k, v := range mExp {
-		v2, ok := m[k]
-		assert.True(t, ok)
-		if !ok {
-			t.Logf("Missing key %s", k)
-			continue
-		}
-		vVal, vErr := v()
-		v2Val, v2Err := v2()
-		assert.Equal(t, vVal, v2Val)
-		assert.Equal(t, vErr, v2Err)
+	for tenant, s := range map[string]push.Stream{"foobar": s1, "foobaz": s2} {
+		bodyFunc, ok := m[tenant]
+		require.True(t, ok, tenant)
+
+		got, err := bodyFunc()
+		require.NoError(t, err)
+
+		want, err := p.marshalLokiPush(&push.PushRequest{Streams: []push.Stream{s}})
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
 	}
 }
