@@ -261,26 +261,26 @@ func bodyErrorStatus(err error) int {
 	return fh.StatusBadRequest
 }
 
-func (p *processor) dispatch(target string, clientIP net.Addr, reqID uuid.UUID, tenantPrefix string, m map[string]func() ([]byte, error)) (res []result) {
+// dispatch sends a request to the target for every tenant in parallel.
+// The map keys are the final tenant IDs.
+func (p *processor) dispatch(target string, clientIP net.Addr, reqID uuid.UUID, m map[string]func() ([]byte, error)) []result {
 	var wg sync.WaitGroup
-	res = make([]result, len(m))
+	res := make([]result, len(m))
 
 	i := 0
 	for tenant, bodyFunc := range m {
 		wg.Add(1)
 
-		go func(idx int, tenant string, bodyFunc func() ([]byte, error)) {
+		go func(idx int) {
 			defer wg.Done()
-
-			r := p.send(target, clientIP, reqID, tenant, bodyFunc)
-			res[idx] = r
-		}(i, tenantPrefix+tenant, bodyFunc)
+			res[idx] = p.send(target, clientIP, reqID, tenant, bodyFunc)
+		}(i)
 
 		i++
 	}
 
 	wg.Wait()
-	return
+	return res
 }
 
 func (p *processor) send(target string, clientIP net.Addr, reqID uuid.UUID, tenant string, bodyFunc func() ([]byte, error)) (r result) {

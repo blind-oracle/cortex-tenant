@@ -172,6 +172,10 @@ func Test_handle_logs_badRequests(t *testing.T) {
 			lokiPushBody(t, lokiStream(`{app=`, lokiEntry("x"))),
 			lokiProtoHeaders, fh.StatusBadRequest,
 		},
+		"invalid tenant": {
+			lokiPushBody(t, lokiStream(`{__tenant__="a/b"}`, lokiEntry("x"))),
+			lokiProtoHeaders, fh.StatusBadRequest,
+		},
 		"no entries": {
 			[]byte(`{"streams": [{"stream": {"__tenant__": "a"}, "values": []}]}`),
 			[]string{"Content-Type", "application/json"}, fh.StatusUnprocessableEntity,
@@ -276,11 +280,11 @@ func Test_createPushRequests(t *testing.T) {
 	s1 := lokiStream(`{app="myapp",__tenant__="foobar"}`, lokiEntry("1"))
 	s2 := lokiStream(`{app="myapp",__tenant__="foobaz"}`, lokiEntry("2"))
 
-	m, err := p.createPushRequests(&push.PushRequest{Streams: []push.Stream{s1, s2}})
+	m, err := p.createPushRequests(&push.PushRequest{Streams: []push.Stream{s1, s2}}, "pfx-")
 	require.NoError(t, err)
 	require.Len(t, m, 2)
 
-	for tenant, s := range map[string]push.Stream{"foobar": s1, "foobaz": s2} {
+	for tenant, s := range map[string]push.Stream{"pfx-foobar": s1, "pfx-foobaz": s2} {
 		bodyFunc, ok := m[tenant]
 		require.True(t, ok, tenant)
 

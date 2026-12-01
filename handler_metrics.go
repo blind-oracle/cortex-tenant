@@ -81,7 +81,13 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 			return
 		}
 
-		r := p.send(p.cfg.Target, clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, func() ([]byte, error) {
+		tenant := tenantPrefix + p.cfg.Tenant.Default
+		if err := validateTenantID(tenant); err != nil {
+			ctx.Error(err.Error(), fh.StatusBadRequest)
+			return
+		}
+
+		r := p.send(p.cfg.Target, clientIP, reqID, tenant, func() ([]byte, error) {
 			return p.marshalPromWrite(wrReqIn)
 		})
 
@@ -89,41 +95,49 @@ func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
 		return
 	}
 
-	m, err := p.createWriteRequests(wrReqIn)
+	m, err := p.createWriteRequests(wrReqIn, tenantPrefix)
 	if err != nil {
 		ctx.Error(err.Error(), fh.StatusBadRequest)
 		return
 	}
 
-	results := p.dispatch(p.cfg.Target, clientIP, reqID, tenantPrefix, m)
+	results := p.dispatch(p.cfg.Target, clientIP, reqID, m)
 	p.respond(ctx, clientIP, reqID, results, timeseriesRequestMetrics)
 }
 
-func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[string]func() ([]byte, error), error) {
-	// Create per-tenant write requests
+// createWriteRequests groups the timeseries by tenant. The returned map is keyed by
+// the final tenant ID (with the prefix), which is validated.
+func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest, tenantPrefix string) (map[string]func() ([]byte, error), error) {
 	m := map[string]*prompb.WriteRequest{}
 
-	for _, ts := range wrReqIn.Timeseries {
+	for i := range wrReqIn.Timeseries {
+		ts := wrReqIn.Timeseries[i]
+
 		tenant, err := p.processTimeseries(&ts)
 		if err != nil {
 			return nil, err
 		}
 
-		metricTimeseriesReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
+		tenantID := tenantPrefix + tenant
 
-		wrReqOut, ok := m[tenant]
+		wrReqOut, ok := m[tenantID]
 		if !ok {
+			if err := validateTenantID(tenantID); err != nil {
+				return nil, err
+			}
+
 			wrReqOut = &prompb.WriteRequest{}
-			m[tenant] = wrReqOut
+			m[tenantID] = wrReqOut
 		}
 
 		wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+		metricTimeseriesReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 	}
 
-	// Marshal results
+	// Marshal lazily so that errors are collected per tenant in send/dispatch
 	resM := make(map[string]func() ([]byte, error), len(m))
-	for tenant, wrReqOut := range m {
-		resM[tenant] = func() ([]byte, error) { // func so err results can be collected in send/dispatch per tenant
+	for tenantID, wrReqOut := range m {
+		resM[tenantID] = func() ([]byte, error) {
 			return p.marshalPromWrite(wrReqOut)
 		}
 	}

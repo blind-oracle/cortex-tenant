@@ -71,7 +71,7 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 		return
 	}
 
-	m, err := p.createPushRequests(pushReq)
+	m, err := p.createPushRequests(pushReq, p.tenantPrefix(ctx))
 	if err != nil {
 		ctx.Error(err.Error(), fh.StatusBadRequest)
 		return
@@ -80,36 +80,42 @@ func (p *processor) handleLogs(ctx *fh.RequestCtx) {
 	clientIP := ctx.RemoteAddr()
 	reqID, _ := uuid.NewRandom()
 
-	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, p.tenantPrefix(ctx), m)
+	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, m)
 	p.respond(ctx, clientIP, reqID, results, streamsRequestMetrics)
 }
 
-func (p *processor) createPushRequests(wrReqIn *push.PushRequest) (map[string]func() ([]byte, error), error) {
-	// Create per-tenant push requests
+// createPushRequests groups the streams by tenant. The returned map is keyed by
+// the final tenant ID (with the prefix), which is validated.
+func (p *processor) createPushRequests(req *push.PushRequest, tenantPrefix string) (map[string]func() ([]byte, error), error) {
 	m := map[string]*push.PushRequest{}
 
-	for _, s := range wrReqIn.Streams {
-		tenant, err := p.processStream(&s)
+	for i := range req.Streams {
+		tenant, err := p.processStream(&req.Streams[i])
 		if err != nil {
 			return nil, err
 		}
 
-		metricStreamsReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
+		tenantID := tenantPrefix + tenant
 
-		wrReqOut, ok := m[tenant]
+		out, ok := m[tenantID]
 		if !ok {
-			wrReqOut = &push.PushRequest{}
-			m[tenant] = wrReqOut
+			if err := validateTenantID(tenantID); err != nil {
+				return nil, err
+			}
+
+			out = &push.PushRequest{}
+			m[tenantID] = out
 		}
 
-		wrReqOut.Streams = append(wrReqOut.Streams, s)
+		out.Streams = append(out.Streams, req.Streams[i])
+		metricStreamsReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 	}
 
-	// Marshal results
+	// Marshal lazily so that errors are collected per tenant in send/dispatch
 	resM := make(map[string]func() ([]byte, error), len(m))
-	for tenant, wrReqOut := range m {
-		resM[tenant] = func() ([]byte, error) {
-			return p.marshalLokiPush(wrReqOut)
+	for tenantID, out := range m {
+		resM[tenantID] = func() ([]byte, error) {
+			return p.marshalLokiPush(out)
 		}
 	}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,16 +169,20 @@ func Test_configLoad_errors(t *testing.T) {
 		yaml string
 		err  string
 	}{
-		"target without scheme":  {"target: 127.0.0.1:9090\n", "invalid target"},
-		"target with bad scheme": {"target: ftp://cortex\n", "invalid target"},
-		"loki target no host":    {"target_loki: http://\n", "invalid target_loki"},
-		"unknown field":          {"foo: bar\n", "unable to parse config"},
-		"unknown nested field":   {"tenant:\n  foo: bar\n", "unable to parse config"},
-		"invalid duration":       {"timeout: soon\n", "unable to parse config"},
-		"user without password":  {"auth:\n  egress:\n    username: foo\n", "password"},
-		"cert without key":       {"auth:\n  ingress:\n    tls_config:\n      cert_file: /a\n", "key_file"},
-		"key without cert":       {"auth:\n  ingress:\n    tls_config:\n      key_file: /a\n", "cert_file"},
-		"negative max size":      {"max_decompressed_size: -1\n", "max_decompressed_size"},
+		"target without scheme":   {"target: 127.0.0.1:9090\n", "invalid target"},
+		"target with bad scheme":  {"target: ftp://cortex\n", "invalid target"},
+		"loki target no host":     {"target_loki: http://\n", "invalid target_loki"},
+		"unknown field":           {"foo: bar\n", "unable to parse config"},
+		"unknown nested field":    {"tenant:\n  foo: bar\n", "unable to parse config"},
+		"invalid duration":        {"timeout: soon\n", "unable to parse config"},
+		"user without password":   {"auth:\n  egress:\n    username: foo\n", "password"},
+		"cert without key":        {"auth:\n  ingress:\n    tls_config:\n      cert_file: /a\n", "key_file"},
+		"key without cert":        {"auth:\n  ingress:\n    tls_config:\n      key_file: /a\n", "cert_file"},
+		"negative max size":       {"max_decompressed_size: -1\n", "max_decompressed_size"},
+		"invalid prefix":          {"tenant:\n  prefix: a/b\n", "invalid tenant prefix"},
+		"invalid default":         {"tenant:\n  default: a|b\n", "invalid default tenant"},
+		"default is dot dot":      {"tenant:\n  default: ..\n", "invalid default tenant"},
+		"default too long w/ pfx": {"tenant:\n  prefix: pfx-\n  default: " + strings.Repeat("a", 148) + "\n", "too long"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := configLoad(writeTempFile(t, "config.yml", []byte(tc.yaml)))

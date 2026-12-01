@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -264,6 +265,38 @@ func Test_handle_tenantPrefix(t *testing.T) {
 	assert.Contains(t, reqs, "pfx-a")
 }
 
+// Tests that invalid tenant IDs are rejected before anything is sent upstream
+func Test_handle_invalidTenant(t *testing.T) {
+	e := newTestEnv(t, func(cfg *config) {
+		cfg.Tenant.PrefixPreferSource = true
+	})
+
+	for name, tc := range map[string]struct {
+		lbls    []string
+		headers []string
+	}{
+		"slash in label":   {lbls: []string{"__tenant__", "a/b"}},
+		"pipe in label":    {lbls: []string{"__tenant__", "a|b"}},
+		"newline in label": {lbls: []string{"__tenant__", "a\r\nX-Evil: 1"}},
+		"dot dot":          {lbls: []string{"__tenant__", ".."}},
+		"invalid source":   {lbls: []string{"__tenant__", "a"}, headers: []string{"X-Scope-OrgID", "x y"}},
+		"too long":         {lbls: []string{"__tenant__", strings.Repeat("a", 151)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := promSeriesBody(t,
+				series("__tenant__", "valid"),
+				series(tc.lbls...),
+			)
+
+			r := e.request(t, fh.MethodPost, "/push", body, tc.headers...)
+			assert.Equal(t, fh.StatusBadRequest, r.code)
+			assert.Contains(t, r.body, "tenant ID")
+		})
+	}
+
+	assert.Empty(t, e.up.requests())
+}
+
 // Tests that the highest upstream status code is passed back with its body
 func Test_handle_maxStatusCode(t *testing.T) {
 	e := newTestEnv(t, nil)
@@ -410,11 +443,11 @@ func Test_createWriteRequests(t *testing.T) {
 
 	m, err := p.createWriteRequests(&prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{ts1, ts2},
-	})
+	}, "pfx-")
 	require.NoError(t, err)
 	require.Len(t, m, 2)
 
-	for tenant, ts := range map[string]prompb.TimeSeries{"foobar": ts1, "foobaz": ts2} {
+	for tenant, ts := range map[string]prompb.TimeSeries{"pfx-foobar": ts1, "pfx-foobaz": ts2} {
 		bodyFunc, ok := m[tenant]
 		require.True(t, ok, tenant)
 
@@ -466,6 +499,6 @@ func FuzzUnmarshalPromWrite(f *testing.F) {
 		}
 
 		// Whatever decodes must also be processable without panicking
-		_, _ = p.createWriteRequests(wr)
+		_, _ = p.createWriteRequests(wr, "")
 	})
 }

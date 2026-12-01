@@ -210,6 +210,16 @@ func (c *config) validate() error {
 		return fmt.Errorf("max_decompressed_size must not be negative, got %d", c.MaxDecompressedSize)
 	}
 
+	if err := validateTenantIDChars(c.Tenant.Prefix); err != nil {
+		return fmt.Errorf("invalid tenant prefix: %w", err)
+	}
+
+	if c.Tenant.Default != "" {
+		if err := validateTenantID(c.Tenant.Prefix + c.Tenant.Default); err != nil {
+			return fmt.Errorf("invalid default tenant: %w", err)
+		}
+	}
+
 	return nil
 }
 
