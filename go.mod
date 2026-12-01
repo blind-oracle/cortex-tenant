@@ -1,6 +1,6 @@
 module github.com/blind-oracle/cortex-tenant
 
-go 1.26.7
+go 1.27.4
 
 require (
 	github.com/blind-oracle/go-common v1.0.7
