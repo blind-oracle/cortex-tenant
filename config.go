@@ -223,16 +223,23 @@ func (c *config) validate() error {
 	return nil
 }
 
-// validateTargetURL checks that the target is an absolute http(s) URL.
+// validateTargetURL checks that the target is an absolute http(s) URL with a host.
 // The HTTP client can't send requests to a target without a scheme and a host.
+// The errors don't contain the credentials of the target, as they're logged.
 func validateTargetURL(name, target string) error {
 	u, err := url.Parse(target)
-	if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
-		err = errors.New("must be an http:// or https:// URL")
+	if err != nil {
+		// A *url.Error contains the whole URL, credentials included
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+
+		return fmt.Errorf("invalid %s: %w", name, err)
 	}
 
-	if err != nil {
-		return fmt.Errorf("invalid %s %q: %w", name, target, err)
+	if u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("invalid %s %q: must be an http:// or https:// URL", name, u.Redacted())
 	}
 
 	return nil

@@ -212,6 +212,22 @@ func Test_configLoad_errors(t *testing.T) {
 	require.ErrorContains(t, err, "unable to parse env vars")
 }
 
+// Tests that the credentials of an invalid target aren't in the error, which is logged
+func Test_configLoad_targetErrorRedacted(t *testing.T) {
+	for _, target := range []string{
+		"ftp://user:secret@cortex/push",     // valid URL, wrong scheme
+		"http://user:secret@[::1/push",      // parse error
+		"http://user:secret@cortex:port/x",  // parse error
+		"https://user:secret@:443/api/push", // no host
+	} {
+		t.Setenv("CT_TARGET", target)
+
+		_, err := configLoad("")
+		require.ErrorContains(t, err, "invalid target", target)
+		assert.NotContains(t, err.Error(), "secret", target)
+	}
+}
+
 // Tests that the password is hidden in the config to be logged, without changing the config itself
 func Test_config_redacted(t *testing.T) {
 	cfg := loadTestConfig(t, fullTestConfig)
