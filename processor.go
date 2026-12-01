@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/blind-oracle/go-common/logger"
-	"github.com/dyson/certman"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -38,6 +37,7 @@ type processor struct {
 	srv *fh.Server
 	cli *fh.Client
 
+	certs      *certReloader
 	promParser parser.Parser
 
 	maxDecompressedSize int
@@ -75,7 +75,7 @@ func newProcessor(c config) (*processor, error) {
 
 		Concurrency: c.Concurrency,
 
-		TLSConfig: &tls.Config{},
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 
 	p.cli = &fh.Client{
@@ -86,7 +86,7 @@ func newProcessor(c config) (*processor, error) {
 		MaxConnsPerHost:    c.MaxConnsPerHost,
 		DialDualStack:      c.EnableIPv6,
 		MaxConnDuration:    c.MaxConnDuration,
-		TLSConfig:          &tls.Config{},
+		TLSConfig:          &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 
 	if caFile := c.Auth.Egress.TlsConfig.CaBundleFile; caFile != "" {
@@ -96,7 +96,10 @@ func newProcessor(c config) (*processor, error) {
 		}
 
 		caCertPool := x509.NewCertPool()
-		caCertPool.AppendCertsFromPEM(caCert)
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			return nil, fmt.Errorf("no valid PEM certificates found in CA bundle %s", caFile)
+		}
+
 		p.cli.TLSConfig.RootCAs = caCertPool
 	}
 
@@ -105,20 +108,19 @@ func newProcessor(c config) (*processor, error) {
 		p.auth.egressHeader = []byte("Basic " + base64.StdEncoding.EncodeToString(authString))
 	}
 
-	if c.Auth.Ingress.TlsConfig.CertFile != "" && c.Auth.Ingress.TlsConfig.KeyFile != "" {
-		cm, err := certman.New(
-			c.Auth.Ingress.TlsConfig.CertFile,
-			c.Auth.Ingress.TlsConfig.KeyFile,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("unable to configure server TLS: %w", err)
-		}
-		err = cm.Watch()
+	certFile, keyFile := c.Auth.Ingress.TlsConfig.CertFile, c.Auth.Ingress.TlsConfig.KeyFile
+	if (certFile == "") != (keyFile == "") {
+		return nil, errors.New("both TLS cert_file and key_file must be set to enable TLS")
+	}
+
+	if certFile != "" {
+		certs, err := newCertReloader(certFile, keyFile, defaultCertReloadInterval, p.Logger)
 		if err != nil {
 			return nil, fmt.Errorf("unable to configure server TLS: %w", err)
 		}
 
-		p.srv.TLSConfig.GetCertificate = cm.GetCertificate
+		p.certs = certs
+		p.srv.TLSConfig.GetCertificate = certs.GetCertificate
 	}
 
 	// For testing
@@ -143,13 +145,14 @@ func (p *processor) run() (err error) {
 		l = p.cfg.pipeIn
 	}
 
-	if p.srv.TLSConfig.GetCertificate == nil {
+	if p.certs == nil {
 		go p.srv.Serve(l)
 	} else {
-		// Just pass empty certFile and keyFile to serveTLS because we have
-		// overriden the static behaviour with CertMan in the processor setup.
+		// Pass empty certFile and keyFile to ServeTLS because
+		// the certificate comes from TLSConfig.GetCertificate.
 		go p.srv.ServeTLS(l, "", "")
 	}
+
 	return
 }
 
@@ -302,5 +305,11 @@ func (p *processor) close() (err error) {
 	// Let healthcheck detect that we're offline
 	time.Sleep(p.cfg.TimeoutShutdown)
 	// Shutdown
-	return p.srv.Shutdown()
+	err = p.srv.Shutdown()
+
+	if p.certs != nil {
+		p.certs.Stop()
+	}
+
+	return err
 }

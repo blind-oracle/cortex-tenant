@@ -172,6 +172,8 @@ func Test_configLoad_errors(t *testing.T) {
 		"unknown nested field":   {"tenant:\n  foo: bar\n", "unable to parse config"},
 		"invalid duration":       {"timeout: soon\n", "unable to parse config"},
 		"user without password":  {"auth:\n  egress:\n    username: foo\n", "password"},
+		"cert without key":       {"auth:\n  ingress:\n    tls_config:\n      cert_file: /a\n", "key_file"},
+		"key without cert":       {"auth:\n  ingress:\n    tls_config:\n      key_file: /a\n", "cert_file"},
 		"negative max size":      {"max_decompressed_size: -1\n", "max_decompressed_size"},
 	} {
 		t.Run(name, func(t *testing.T) {

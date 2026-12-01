@@ -193,6 +193,11 @@ func (c *config) validate() error {
 		return errors.New("egress auth user specified, but the password is not")
 	}
 
+	tlsCfg := c.Auth.Ingress.TlsConfig
+	if (tlsCfg.CertFile == "") != (tlsCfg.KeyFile == "") {
+		return errors.New("both auth.ingress.tls_config.cert_file and key_file must be set to enable TLS")
+	}
+
 	if c.MaxDecompressedSize < 0 {
 		return fmt.Errorf("max_decompressed_size must not be negative, got %d", c.MaxDecompressedSize)
 	}

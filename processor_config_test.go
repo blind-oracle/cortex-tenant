@@ -123,6 +123,16 @@ func Test_CABundleFileFail(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Tests that a CA Bundle File without any valid certificate is rejected
+// instead of silently resulting in an empty trust store
+func Test_CABundleFileInvalid(t *testing.T) {
+	cfg := config{}
+	cfg.Auth.Egress.TlsConfig.CaBundleFile = writeTempFile(t, "ca.crt", []byte("not a certificate"))
+
+	_, err := newProcessor(cfg)
+	require.ErrorContains(t, err, "no valid PEM certificates")
+}
+
 // Tests that when a CA Bundle file is given its certs are loaded into the client
 // used by the processor
 func Test_CABundleFile(t *testing.T) {
@@ -176,6 +186,15 @@ func Test_NoCABundleFile(t *testing.T) {
 	// Empty RootCAs means the TLSConfig will fall back to using system trust
 	// certs, as desired.
 	require.Nil(t, p.cli.TLSConfig.RootCAs)
+}
+
+// Tests that TLS 1.2 is the minimum version for both the server and the client
+func Test_TLSMinVersion(t *testing.T) {
+	p, err := newProcessor(config{})
+	require.NoError(t, err)
+
+	assert.Equal(t, uint16(tls.VersionTLS12), p.srv.TLSConfig.MinVersion)
+	assert.Equal(t, uint16(tls.VersionTLS12), p.cli.TLSConfig.MinVersion)
 }
 
 // Runs the processor, requiring that it succeeds, and registering a cleanup
@@ -263,6 +282,38 @@ func Test_TlsFail(t *testing.T) {
 	cfg.Auth.Ingress.TlsConfig.KeyFile = filepath.Join(dir, "file_does_not_exist.key")
 
 	_, err := newProcessor(cfg)
+	require.Error(t, err)
+}
+
+// Tests that a key that doesn't match the certificate fails at startup,
+// instead of starting a server that fails every TLS handshake
+func Test_TlsMismatchedKey(t *testing.T) {
+	ca, privateKey := generateParsedCA(t, "Test CA")
+	certFile, _ := makeCertKeyPair(t, ca, privateKey)
+	_, otherKeyFile := makeCertKeyPair(t, ca, privateKey)
+
+	cfg := config{}
+	cfg.Auth.Ingress.TlsConfig.CertFile = certFile
+	cfg.Auth.Ingress.TlsConfig.KeyFile = otherKeyFile
+
+	_, err := newProcessor(cfg)
+	require.Error(t, err)
+}
+
+// Tests that setting only one of CertFile / KeyFile fails instead of silently
+// serving plain HTTP
+func Test_TlsIncomplete(t *testing.T) {
+	ca, privateKey := generateParsedCA(t, "Test CA")
+	certFile, keyFile := makeCertKeyPair(t, ca, privateKey)
+
+	cfg := config{}
+	cfg.Auth.Ingress.TlsConfig.CertFile = certFile
+	_, err := newProcessor(cfg)
+	require.Error(t, err)
+
+	cfg = config{}
+	cfg.Auth.Ingress.TlsConfig.KeyFile = keyFile
+	_, err = newProcessor(cfg)
 	require.Error(t, err)
 }
 
