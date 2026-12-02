@@ -11,8 +11,14 @@ import (
 func get(t *testing.T, h http.Handler, path string) int {
 	t.Helper()
 
+	return serve(t, h, http.MethodGet, path)
+}
+
+func serve(t *testing.T, h http.Handler, method, path string) int {
+	t.Helper()
+
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 
 	return rec.Code
 }
@@ -34,6 +40,11 @@ func Test_newPprofMux(t *testing.T) {
 	assert.Equal(t, http.StatusOK, get(t, mux, "/debug/pprof/cmdline"))
 	assert.Equal(t, http.StatusOK, get(t, mux, "/debug/pprof/heap"))
 	assert.Equal(t, http.StatusNotFound, get(t, mux, "/metrics"))
+
+	// Only GET, like the standard library: POST /symbol reads a request body of any size
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/symbol", "/debug/pprof/cmdline"} {
+		assert.Equal(t, http.StatusMethodNotAllowed, serve(t, mux, http.MethodPost, path), path)
+	}
 }
 
 func Test_newAuxServer(t *testing.T) {
