@@ -140,7 +140,9 @@ config:
     # -- Username
     # (env: `CT_AUTH_EGRESS_USERNAME`)
     username:
-    # -- Password. Stored in a Secret created by the chart, unless `existingSecret` is set
+    # -- Password. Stored in a Secret created by the chart, unless `existingSecret` is set.
+    # The pods aren't restarted when the credentials change, restart them to use the new ones,
+    # e.g. with `kubectl rollout restart deployment/<name>`.
     # (env: `CT_AUTH_EGRESS_PASSWORD`)
     password:
     # -- Secret should pass the `CT_AUTH_EGRESS_USERNAME` and `CT_AUTH_EGRESS_PASSWORD` env variables.

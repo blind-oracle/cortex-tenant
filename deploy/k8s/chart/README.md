@@ -26,7 +26,7 @@ A Helm Chart for cortex-tenant
 | config.tls.existingSecret | string | `null` | Secret should be of type kubernetes.io/tls with tls.key and tls.crt entries |
 | config.auth.enabled | bool | `false` | Egress HTTP basic auth -> add `Authentication` header to outgoing requests |
 | config.auth.existingSecret | string | `nil` | Secret should pass the `CT_AUTH_EGRESS_USERNAME` and `CT_AUTH_EGRESS_PASSWORD` env variables. If set, `username` and `password` are ignored. |
-| config.auth.password | string | `nil` | Password. Stored in a Secret created by the chart, unless `existingSecret` is set (env: `CT_AUTH_EGRESS_PASSWORD`) |
+| config.auth.password | string | `nil` | Password. Stored in a Secret created by the chart, unless `existingSecret` is set. The pods aren't restarted when the credentials change, restart them to use the new ones, e.g. with `kubectl rollout restart deployment/<name>`. (env: `CT_AUTH_EGRESS_PASSWORD`) |
 | config.auth.username | string | `nil` | Username (env: `CT_AUTH_EGRESS_USERNAME`) |
 | config.concurrency | int | `1000` | Max number of parallel incoming HTTP requests to handle (env: `CT_CONCURRENCY`) |
 | config.enable_ipv6 | bool | `false` | Whether to enable querying for IPv6 records (env: `CT_ENABLE_IPV6`) |
