@@ -225,17 +225,12 @@ func (c *config) validate() error {
 
 // validateTargetURL checks that the target is an absolute http(s) URL with a host.
 // The HTTP client can't send requests to a target without a scheme and a host.
-// The errors don't contain the target, as it can have credentials and they're logged.
+// The errors don't contain any part of the target, as it can have credentials and they're logged.
 func validateTargetURL(name, target string) error {
 	u, err := url.Parse(target)
 	if err != nil {
-		// A *url.Error contains the whole URL, credentials included
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-
-		return fmt.Errorf("invalid %s: %w", name, err)
+		// Parse errors contain parts of the URL: "http://user:secret" is an invalid port ":secret"
+		return fmt.Errorf("invalid %s: not a valid URL", name)
 	}
 
 	if u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" {
@@ -259,12 +254,17 @@ func (c *config) redacted() config {
 	return r
 }
 
-// redactURL hides the credentials of a URL to log it: the password, as in
-// https://user:pass@host, and the query values, as in https://host/push?token=secret.
+// redactURL hides the credentials of a URL to log it: the whole user info, as in
+// https://user:pass@host (a token can be passed as the user name), and the query values,
+// as in https://host/push?token=secret.
 func redactURL(s string) string {
 	u, err := url.Parse(s)
 	if err != nil || u.Opaque != "" {
 		return redactedValue
+	}
+
+	if u.User != nil {
+		u.User = url.User("xxxxx")
 	}
 
 	if u.RawQuery != "" {
@@ -276,5 +276,5 @@ func redactURL(s string) string {
 		u.RawQuery = q.Encode()
 	}
 
-	return u.Redacted()
+	return u.String()
 }

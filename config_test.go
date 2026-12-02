@@ -220,6 +220,7 @@ func Test_configLoad_targetErrorRedacted(t *testing.T) {
 		"http://user:secret@cortex:port/x",  // parse error
 		"https://user:secret@:443/api/push", // no host
 		"user:secret@cortex/push",           // no scheme, parsed as an opaque URL
+		"http://user:secret",                // parse error: "secret" is read as the port
 	} {
 		t.Setenv("CT_TARGET", target)
 
@@ -246,8 +247,12 @@ func Test_config_redacted(t *testing.T) {
 	cfg.Target = "https://user:urlsecret@cortex/push"
 	r = cfg.redacted()
 	assert.NotContains(t, r.Target, "urlsecret")
-	assert.Contains(t, r.Target, "user")
+	assert.NotContains(t, r.Target, "user")
 	assert.Equal(t, "https://user:urlsecret@cortex/push", cfg.Target)
+
+	// The whole user info: a token can be passed as the user name
+	cfg.Target = "https://api-token@cortex/push"
+	assert.Equal(t, "https://xxxxx@cortex/push", cfg.redacted().Target)
 	assert.Equal(t, "https://loki/loki/api/v1/push", r.TargetLoki)
 
 	// And so are query values, e.g. tokens
