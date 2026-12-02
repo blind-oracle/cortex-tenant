@@ -25,21 +25,68 @@ type lokiJSONPushRequest struct {
 type lokiJSONStream struct {
 	// Pointers to tell null values apart, which json.Unmarshal decodes as empty strings
 	Stream map[string]*string `json:"stream"`
-	Values []json.RawMessage  `json:"values"`
+	Values lokiJSONEntries    `json:"values"`
+}
+
+// lokiJSONEntries decodes the values of a stream one at a time. Unlike decoding
+// into a []json.RawMessage first, it doesn't keep a copy of every value, and
+// null values take no memory.
+type lokiJSONEntries []push.Entry
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (es *lokiJSONEntries) UnmarshalJSON(b []byte) error {
+	if isJSONNull(b) {
+		return nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(b))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return errors.New("values must be an array")
+	}
+
+	// Reused for every value: the decoded entries don't keep references to it
+	var raw json.RawMessage
+
+	for i := 0; dec.More(); i++ {
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+
+		if isJSONNull(raw) {
+			continue
+		}
+
+		e, err := decodeLokiJSONEntry(raw)
+		if err != nil {
+			return fmt.Errorf("entry %d: %w", i, err)
+		}
+
+		*es = append(*es, e)
+	}
+
+	// Consume the closing ']'
+	_, err = dec.Token()
+	return err
 }
 
 // decodeLokiPushJSON decodes a JSON Loki push request into its protobuf representation.
 // It follows the rules of Loki's own decoder: the timestamp and the line must be strings,
 // and the optional structured metadata must be an object with string values.
+// Streams without entries are dropped, as there's nothing to forward.
 func decodeLokiPushJSON(b []byte) (*push.PushRequest, error) {
 	var in lokiJSONPushRequest
 	if err := json.Unmarshal(b, &in); err != nil {
 		return nil, err
 	}
 
-	out := &push.PushRequest{
-		Streams: make([]push.Stream, 0, len(in.Streams)),
-	}
+	// Not preallocated: the number of streams in the body says little about the useful ones
+	out := &push.PushRequest{}
 
 	for i, s := range in.Streams {
 		if s == nil {
@@ -55,25 +102,14 @@ func decodeLokiPushJSON(b []byte) (*push.PushRequest, error) {
 			lbls[name] = *value
 		}
 
-		stream := push.Stream{
+		if len(s.Values) == 0 {
+			continue
+		}
+
+		out.Streams = append(out.Streams, push.Stream{
 			Labels:  lokiLabelsString(lbls),
-			Entries: make([]push.Entry, 0, len(s.Values)),
-		}
-
-		for j, v := range s.Values {
-			if isJSONNull(v) {
-				continue
-			}
-
-			e, err := decodeLokiJSONEntry(v)
-			if err != nil {
-				return nil, fmt.Errorf("stream %d, entry %d: %w", i, j, err)
-			}
-
-			stream.Entries = append(stream.Entries, e)
-		}
-
-		out.Streams = append(out.Streams, stream)
+			Entries: s.Values,
+		})
 	}
 
 	return out, nil

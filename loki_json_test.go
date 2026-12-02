@@ -1,6 +1,8 @@
 package main
 
 import (
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +31,7 @@ func Test_decodeLokiPushJSON(t *testing.T) {
 		"unknown": true
 	}`))
 	require.NoError(t, err)
-	require.Len(t, req.Streams, 3)
+	require.Len(t, req.Streams, 2, "streams without entries are dropped")
 
 	s := req.Streams[0]
 	assert.Equal(t, `{app="a\"b", job="x"}`, s.Labels)
@@ -50,10 +52,8 @@ func Test_decodeLokiPushJSON(t *testing.T) {
 	assert.Empty(t, s.Entries[2].StructuredMetadata)
 
 	assert.Equal(t, "{}", req.Streams[1].Labels)
-	assert.Empty(t, req.Streams[1].Entries)
-
-	require.Len(t, req.Streams[2].Entries, 1)
-	assert.Equal(t, time.Unix(0, -1).UTC(), req.Streams[2].Entries[0].Timestamp)
+	require.Len(t, req.Streams[1].Entries, 1)
+	assert.Equal(t, time.Unix(0, -1).UTC(), req.Streams[1].Entries[0].Timestamp)
 
 	// The labels can be parsed back
 	lbls, err := parser.NewParser(parser.Options{}).ParseMetric(s.Labels)
@@ -89,6 +89,27 @@ func Test_decodeLokiPushJSON_errors(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+// Tests that null values in a stream don't take memory: each used to reserve a whole log entry
+func Test_decodeLokiPushJSON_nullValuesMemory(t *testing.T) {
+	body := []byte(`{"streams": [{"stream": {"a": "b"}, "values": [` + strings.Repeat("null,", 1_000_000) + `["1", "x"]]}]}`)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	req, err := decodeLokiPushJSON(body)
+
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Len(t, req.Streams[0].Entries, 1)
+
+	// Decoding into []json.RawMessage with a preallocated entry per value took ~45x the body.
+	// Now it's close to nothing, but the race detector inflates allocations to ~16x.
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("allocated %d MB for a %d MB body", allocated>>20, len(body)>>20)
+	assert.Less(t, allocated, uint64(30*len(body)))
 }
 
 func Test_lokiLabelsString(t *testing.T) {
