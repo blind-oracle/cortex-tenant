@@ -24,6 +24,10 @@ import (
 // errBodyTooLarge is returned when a request body exceeds the configured limit after decompression.
 var errBodyTooLarge = errors.New("request body is too large")
 
+// maxSnappyRatio bounds the compression ratio of Snappy. Its best case is a 3-byte copy
+// element that produces 64 bytes, i.e. ~21x, so a larger decoded length is impossible.
+const maxSnappyRatio = 32
+
 type result struct {
 	code     int
 	body     []byte
@@ -228,6 +232,11 @@ func (p *processor) decodeSnappy(b []byte) ([]byte, error) {
 
 	if n > p.maxDecompressedSize {
 		return nil, fmt.Errorf("%w: %d bytes after decompression, limit is %d", errBodyTooLarge, n, p.maxDecompressedSize)
+	}
+
+	// snappy.Decode allocates the claimed length before finding out that the input is corrupt
+	if n > maxSnappyRatio*len(b) {
+		return nil, fmt.Errorf("unable to unpack Snappy: a decoded length of %d bytes is impossible for %d bytes", n, len(b))
 	}
 
 	decoded, err := snappy.Decode(nil, b)

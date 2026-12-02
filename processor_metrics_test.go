@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -409,6 +410,32 @@ func Test_handle_snappyBomb(t *testing.T) {
 	r = e.request(t, fh.MethodPost, "/push", snappy.Encode(nil, make([]byte, 65)))
 	assert.Equal(t, fh.StatusRequestEntityTooLarge, r.code)
 	assert.Empty(t, e.up.requests())
+}
+
+// Tests that a Snappy block claiming a decoded length that's impossible for its size
+// is rejected without allocating it, even under the size limit
+func Test_decodeSnappy_impossibleLength(t *testing.T) {
+	p := createProcessor(t, nil)
+
+	// 8 bytes claiming 99 MiB, under the default limit of 100 MiB
+	bogus := append(binary.AppendUvarint(nil, 99<<20), 0, 1, 2, 3)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	_, err := p.decodeSnappy(bogus)
+
+	runtime.ReadMemStats(&after)
+	require.ErrorContains(t, err, "impossible")
+	assert.NotErrorIs(t, err, errBodyTooLarge)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(10<<20))
+
+	// The best compression Snappy achieves is ~21x, which must still be accepted
+	zeros := make([]byte, 8<<20)
+	decoded, err := p.decodeSnappy(snappy.Encode(nil, zeros))
+	require.NoError(t, err)
+	assert.Equal(t, zeros, decoded)
 }
 
 func Test_marshalPromWrite(t *testing.T) {
