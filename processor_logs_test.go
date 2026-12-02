@@ -151,6 +151,21 @@ func Test_handle_logs_jsonStructuredMetadata(t *testing.T) {
 		req.Streams[0].Entries[0].StructuredMetadata)
 }
 
+// Tests that a JSON label name can't inject other labels, e.g. a tenant label
+func Test_handle_logs_jsonLabelNameInjection(t *testing.T) {
+	e := newTestEnv(t, nil)
+
+	r := e.request(t, fh.MethodPost, "/loki/push", []byte(`{"streams": [{
+		"stream": {"app=\"x\",__tenant__=\"victim\",job": "y"},
+		"values": [["1", "line"]]
+	}]}`), "Content-Type", "application/json")
+	require.Equal(t, fh.StatusOK, r.code, r.body)
+
+	reqs := e.up.byTenant(t)
+	assert.NotContains(t, reqs, "victim")
+	assert.Contains(t, reqs, "default")
+}
+
 // Tests the errors in the request format
 func Test_handle_logs_badRequests(t *testing.T) {
 	e := newTestEnv(t, nil)

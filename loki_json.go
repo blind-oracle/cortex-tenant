@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/grafana/loki/pkg/push"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 // lokiJSONPushRequest is the JSON body of a Loki push request:
@@ -195,27 +194,10 @@ func decodeStringObject(raw json.RawMessage) (push.LabelsAdapter, error) {
 	return out, nil
 }
 
-// lokiLabelsString formats stream labels the same way Loki does: {a="b", c="d"}, sorted by name.
+// lokiLabelsString formats stream labels like Loki does: {a="b", c="d"}, sorted by name.
+// Names that aren't valid identifiers are quoted, so a name can't be read back as several labels.
 func lokiLabelsString(m map[string]string) string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(strconv.Quote(m[k]))
-	}
-	b.WriteByte('}')
-
-	return b.String()
+	return labels.FromMap(m).String()
 }
 
 // unmarshalString decodes a JSON string. Unlike json.Unmarshal, it rejects null.

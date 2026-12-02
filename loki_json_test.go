@@ -115,6 +115,16 @@ func Test_decodeLokiPushJSON_nullValuesMemory(t *testing.T) {
 func Test_lokiLabelsString(t *testing.T) {
 	assert.Equal(t, "{}", lokiLabelsString(nil))
 	assert.Equal(t, `{a="1", b="x\ny"}`, lokiLabelsString(map[string]string{"b": "x\ny", "a": "1"}))
+
+	// A name with quotes and commas is quoted, and parsed back as a single label
+	name := `app="x",__tenant__="victim",job`
+	s := lokiLabelsString(map[string]string{name: "y"})
+
+	lbls, err := parser.NewParser(parser.Options{}).ParseMetric(s)
+	require.NoError(t, err)
+	assert.Equal(t, 1, lbls.Len())
+	assert.Equal(t, "y", lbls.Get(name))
+	assert.Empty(t, lbls.Get("__tenant__"))
 }
 
 func FuzzDecodeLokiPushJSON(f *testing.F) {
