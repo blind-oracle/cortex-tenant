@@ -1,4 +1,4 @@
-FROM golang:latest AS builder
+FROM golang:1.27 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -32,6 +32,6 @@ USER 65534
 
 WORKDIR /data
 
-COPY --from=alpine:latest /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=alpine:3.24 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 ENTRYPOINT ["/cortex-tenant"]
 CMD ["-config", "/data/cortex-tenant.yml"]

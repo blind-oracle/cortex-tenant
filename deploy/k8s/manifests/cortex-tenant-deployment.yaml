@@ -21,6 +21,12 @@ spec:
         - image: ghcr.io/blind-oracle/cortex-tenant:latest
           imagePullPolicy: IfNotPresent
           name: cortex-tenant
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8080
               name: cortex-tenant
@@ -28,6 +34,12 @@ spec:
           volumeMounts:
             - mountPath: /data/
               name: config-file
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       volumes:
         - configMap:
             name: cortex-tenant-configmap

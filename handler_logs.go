@@ -1,21 +1,15 @@
 package main
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
-	"github.com/grafana/loki/v3/pkg/logproto"
-	lokiunmarshal "github.com/grafana/loki/v3/pkg/util/unmarshal"
-	me "github.com/hashicorp/go-multierror"
-	"github.com/pkg/errors"
+	"github.com/grafana/loki/pkg/push"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/prometheus/promql/parser"
 	fh "github.com/valyala/fasthttp"
 )
 
@@ -54,249 +48,224 @@ var (
 		Name:      "streams_requests",
 		Help:      "The total number of tenant-specific streams writes.",
 	}, []string{"tenant"})
+
+	streamsRequestMetrics = requestMetrics{
+		requests: metricStreamsRequests,
+		errors:   metricStreamsRequestErrors,
+		duration: metricStreamsRequestDurationMilliseconds,
+	}
 )
 
+// tenantStream is a stream (or a part of its entries) that belongs to a tenant.
+type tenantStream struct {
+	tenant string
+	stream push.Stream
+}
+
 func (p *processor) handleLogs(ctx *fh.RequestCtx) {
-	metricStreamsBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
+	metricStreamsBatchesReceivedBytes.Observe(float64(len(ctx.Request.Body())))
 	metricStreamsBatchesReceived.Inc()
 
-	var wrReqIn *logproto.PushRequest
-	var err error
-	var body []byte
-	var contentTypeStr string
-	body, contentTypeStr, err = decodeRequestBodyAndContentType(ctx)
+	pushReq, err := p.decodeLokiPush(ctx)
 	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
-		return
-	}
-	switch {
-	case strings.HasPrefix(contentTypeStr, "application/x-protobuf"):
-		wrReqIn, err = p.unmarshalLokiPush(body)
-	case strings.HasPrefix(contentTypeStr, "application/json"):
-		wrReqIn, err = p.unmarshalLokiPushJson(body)
-	default:
-		err = fmt.Errorf("unsupported Content-Type %s, must be application/x-protobuf or application/json", contentTypeStr)
-	}
-	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
+		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
-	tenantPrefix := p.cfg.Tenant.Prefix
+	if countEntries(pushReq) == 0 {
+		ctx.Error("error at least one valid stream is required for ingestion", fh.StatusUnprocessableEntity)
+		return
+	}
 
-	if p.cfg.Tenant.PrefixPreferSource {
-		sourceTenantPrefix := string(ctx.Request.Header.Peek(p.cfg.Tenant.Header))
-		if sourceTenantPrefix != "" {
-			tenantPrefix = sourceTenantPrefix + "-"
-		}
+	m, err := p.createPushRequests(pushReq, p.tenantPrefix(ctx))
+	if err != nil {
+		ctx.Error(err.Error(), fh.StatusBadRequest)
+		return
 	}
 
 	clientIP := ctx.RemoteAddr()
 	reqID, _ := uuid.NewRandom()
 
-	if len(wrReqIn.Streams) == 0 || len(wrReqIn.Streams[0].Entries) == 0 {
-		ctx.Error("error at least one valid stream is required for ingestion", fh.StatusUnprocessableEntity)
-		return
+	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, m)
+	p.respond(ctx, clientIP, reqID, results, streamsRequestMetrics)
+}
+
+func countEntries(req *push.PushRequest) (n int) {
+	for _, s := range req.Streams {
+		n += len(s.Entries)
 	}
 
-	m, err := p.createPushRequests(wrReqIn)
-	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
-		return
-	}
+	return
+}
 
-	metricTenant := ""
-	var errs *me.Error
-	results := p.dispatch(p.cfg.TargetLoki, clientIP, reqID, tenantPrefix, m)
+// createPushRequests groups the streams by tenant. The returned map is keyed by
+// the final tenant ID (with the prefix), which is validated. Streams without entries are skipped.
+func (p *processor) createPushRequests(req *push.PushRequest, tenantPrefix string) (map[string]func() ([]byte, error), error) {
+	m := map[string]*push.PushRequest{}
 
-	code, body := 0, []byte("Ok")
-
-	// Return 204 regardless of errors if AcceptAll is enabled
-	if p.cfg.Tenant.AcceptAll {
-		code, body = 204, nil
-		goto out
-	}
-
-	for _, r := range results {
-		if p.cfg.MetricsIncludeTenant {
-			metricTenant = r.tenant
-		}
-
-		metricStreamsRequests.WithLabelValues(metricTenant).Inc()
-
-		if r.err != nil {
-			metricStreamsRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = me.Append(errs, r.err)
-			p.Errorf("src=%s %s", clientIP, r.err)
+	for i := range req.Streams {
+		if len(req.Streams[i].Entries) == 0 {
 			continue
 		}
 
-		if r.code < 200 || r.code >= 300 {
-			if p.cfg.LogResponseErrors {
-				p.Errorf("src=%s req_id=%s HTTP code %d (%s)", clientIP, reqID, r.code, string(r.body))
-			}
-		}
-
-		if r.code > code {
-			code, body = r.code, r.body
-		}
-
-		metricStreamsRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
-	}
-
-	if errs.ErrorOrNil() != nil {
-		ctx.Error(errs.Error(), fh.StatusInternalServerError)
-		return
-	}
-
-out:
-	// Pass back max status code from upstream response
-	ctx.SetBody(body)
-	ctx.SetStatusCode(code)
-}
-
-func (p *processor) createPushRequests(wrReqIn *logproto.PushRequest) (map[string]func() ([]byte, error), error) {
-	// Create per-tenant push requests
-	m := map[string]*logproto.PushRequest{}
-
-	for _, s := range wrReqIn.Streams {
-		tenant, err := p.processStream(&s)
+		parts, err := p.processStream(&req.Streams[i])
 		if err != nil {
 			return nil, err
 		}
 
-		if p.cfg.MetricsIncludeTenant {
-			metricStreamsReceived.WithLabelValues(tenant).Inc()
-		} else {
-			metricStreamsReceived.WithLabelValues("").Inc()
-		}
+		for _, part := range parts {
+			tenantID := tenantPrefix + part.tenant
 
-		wrReqOut, ok := m[tenant]
-		if !ok {
-			wrReqOut = &logproto.PushRequest{}
-			m[tenant] = wrReqOut
-		}
+			out, ok := m[tenantID]
+			if !ok {
+				if err := validateTenantID(tenantID); err != nil {
+					return nil, err
+				}
 
-		wrReqOut.Streams = append(wrReqOut.Streams, s)
+				out = &push.PushRequest{}
+				m[tenantID] = out
+			}
+
+			out.Streams = append(out.Streams, part.stream)
+			metricStreamsReceived.WithLabelValues(p.metricTenant(part.tenant)).Inc()
+		}
 	}
 
-	// Marshal results
+	// Marshal lazily so that errors are collected per tenant in send/dispatch
 	resM := make(map[string]func() ([]byte, error), len(m))
-	for tenant, wrReqOut := range m {
-		resM[tenant] = func() ([]byte, error) {
-			return p.marshalLokiPush(wrReqOut)
+	for tenantID, out := range m {
+		resM[tenantID] = func() ([]byte, error) {
+			return p.marshalLokiPush(out)
 		}
 	}
 
 	return resM, nil
 }
 
-func (p *processor) marshalLokiPush(wrReq *logproto.PushRequest) ([]byte, error) {
-	encoded, err := proto.Marshal(wrReq)
-	if err != nil {
-		return nil, errors.Wrap(err, "Unable to marshal protobuf")
-	}
-
-	return snappy.Encode(nil, encoded), nil
-}
-
-func (p *processor) unmarshalLokiPush(b []byte) (*logproto.PushRequest, error) {
-	req := &logproto.PushRequest{}
-	if err := proto.Unmarshal(b, req); err != nil {
-		return nil, fmt.Errorf("unable to unmarshal protobuf: %w", err)
-	}
-	return req, nil
-}
-
-func (p *processor) unmarshalLokiPushJson(b []byte) (*logproto.PushRequest, error) {
-	reader := bytes.NewReader(b)
-	req := &logproto.PushRequest{}
-	if err := lokiunmarshal.DecodePushRequest(reader, req); err != nil {
-		return nil, fmt.Errorf("unable to unmarshal json: %w", err)
-	}
-	return req, nil
-}
-
-func (p *processor) processStream(s *logproto.Stream) (tenant string, err error) {
-	labels, err := streamLabels(s)
-	if err != nil {
-		return "", err
-	}
-	tenant = findMatchingLabelValue(labels, p.cfg.Tenant.LabelList)
-	if tenant != "" {
-		return
-	}
-
-	// Fallback to default tenant if configured
-	if p.cfg.Tenant.Default == "" {
-		return "", fmt.Errorf("label(s): {'%s'} not found, actual values: %v", strings.Join(p.cfg.Tenant.LabelList, "','"), labels)
-	}
-
-	return p.cfg.Tenant.Default, nil
-}
-
-func findMatchingLabelValue(labels []logproto.LabelAdapter, configuredLabels []string) string {
-	for _, l := range labels {
-		for _, configuredLabel := range configuredLabels {
-			if l.Name == configuredLabel {
-				return l.Value
-			}
-		}
-	}
-	return ""
-}
-
-func streamLabels(s *logproto.Stream) ([]logproto.LabelAdapter, error) {
-	// Parse labels in prometheus format {foo="bar", baz="bax"}
-	lbls, err := parser.ParseMetric(s.Labels)
+// processStream finds the tenant(s) of a stream.
+//
+// The stream labels are checked first: if one of the configured labels is found there,
+// the whole stream belongs to that tenant. Otherwise the structured metadata of each entry
+// is checked, and the entries are split between tenants as needed. Entries without a tenant
+// go to the default tenant, if one is configured.
+func (p *processor) processStream(s *push.Stream) ([]tenantStream, error) {
+	lbls, err := p.promParser.ParseMetric(s.Labels)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse stream labels: %w", err)
 	}
-	result := make([]logproto.LabelAdapter, 0, len(lbls))
-	for _, l := range lbls {
-		result = append(result, logproto.LabelAdapter{
-			Name:  l.Name,
-			Value: l.Value,
-		})
+
+	if tenant := findTenantLabelSet(p.cfg.Tenant.LabelList, lbls); tenant != "" {
+		return []tenantStream{{tenant: tenant, stream: *s}}, nil
 	}
-	return result, nil
+
+	var parts []tenantStream
+	partIdx := map[string]int{}
+
+	for _, e := range s.Entries {
+		tenant, idx := findTenantLokiLabels(p.cfg.Tenant.LabelList, e.StructuredMetadata)
+		if idx < 0 {
+			if p.cfg.Tenant.Default == "" {
+				return nil, fmt.Errorf(
+					"label(s): {'%s'} not found in stream labels %s or structured metadata",
+					strings.Join(p.cfg.Tenant.LabelList, "','"), s.Labels,
+				)
+			}
+
+			tenant = p.cfg.Tenant.Default
+		}
+
+		i, ok := partIdx[tenant]
+		if !ok {
+			i = len(parts)
+			partIdx[tenant] = i
+			parts = append(parts, tenantStream{
+				tenant: tenant,
+				stream: push.Stream{Labels: s.Labels, Hash: s.Hash},
+			})
+		}
+
+		parts[i].stream.Entries = append(parts[i].stream.Entries, e)
+	}
+
+	return parts, nil
 }
 
-func decodeRequestBodyAndContentType(ctx *fh.RequestCtx) (body []byte, contentTypeStr string, err error) {
-	contentType := ctx.Request.Header.Peek("Content-Type")
-	if contentType == nil {
-		err = errors.New("missing Content-Type header")
+// decodeLokiPush decodes a Loki push request in protobuf or JSON format.
+func (p *processor) decodeLokiPush(ctx *fh.RequestCtx) (*push.PushRequest, error) {
+	body, contentType, err := p.decodeLokiBody(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case strings.HasPrefix(contentType, "application/x-protobuf"):
+		return p.unmarshalLokiPush(body)
+	case strings.HasPrefix(contentType, "application/json"):
+		return p.unmarshalLokiPushJSON(body)
+	default:
+		return nil, fmt.Errorf("unsupported Content-Type %s, must be application/x-protobuf or application/json", contentType)
+	}
+}
+
+// decodeLokiBody returns the decompressed request body and its content type.
+// Protobuf is always Snappy-compressed. JSON is not compressed unless Content-Encoding says so.
+// The size limit applies to the body after decompression, or as is if it isn't compressed.
+func (p *processor) decodeLokiBody(ctx *fh.RequestCtx) (body []byte, contentType string, err error) {
+	ct := ctx.Request.Header.Peek(fh.HeaderContentType)
+	if len(ct) == 0 {
+		return nil, "", errors.New("missing Content-Type header")
+	}
+
+	contentType = string(ct)
+
+	switch encoding := string(ctx.Request.Header.Peek(fh.HeaderContentEncoding)); encoding {
+	case "":
+		if strings.HasPrefix(contentType, "application/x-protobuf") {
+			body, err = p.decodeSnappy(ctx.Request.Body())
+		} else if body = ctx.Request.Body(); len(body) > p.maxDecompressedSize {
+			err = fmt.Errorf("%w: %d bytes, limit is %d", errBodyTooLarge, len(body), p.maxDecompressedSize)
+		}
+
+	case "snappy":
+		body, err = p.decodeSnappy(ctx.Request.Body())
+
+	case "gzip":
+		body, err = p.decodeGzip(ctx)
+
+	default:
+		err = fmt.Errorf("unsupported Content-Encoding %s, must be snappy or gzip", encoding)
+	}
+
+	if err != nil {
 		return nil, "", err
 	}
-	contentTypeStr = string(contentType)
-	encoding := ctx.Request.Header.Peek("Content-Encoding")
-	if encoding == nil {
-		// Protobuf must always be snappy encoded and json not encoded unless specified
-		if strings.HasPrefix(contentTypeStr, "application/x-protobuf") {
-			body, err = snappy.Decode(nil, ctx.Request.Body())
-			if err != nil {
-				return nil, "", err
-			}
-		} else {
-			body = ctx.Request.Body()
-		}
-	} else {
-		encodingStr := string(encoding)
-		switch encodingStr {
-		case "snappy":
-			body, err = snappy.Decode(nil, ctx.Request.Body())
-			if err != nil {
-				return nil, "", err
-			}
-		case "gzip":
-			body, err = ctx.Request.BodyGunzip()
-			if err != nil {
-				return nil, "", err
-			}
-		default:
-			err = fmt.Errorf("unsupported Content-Encoding %s, must be snappy or gzip", encodingStr)
-			return nil, "", err
-		}
+
+	return body, contentType, nil
+}
+
+func (p *processor) marshalLokiPush(req *push.PushRequest) ([]byte, error) {
+	b, err := req.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("unable to marshal protobuf: %w", err)
 	}
-	return body, contentTypeStr, nil
+
+	return snappy.Encode(nil, b), nil
+}
+
+func (p *processor) unmarshalLokiPush(b []byte) (*push.PushRequest, error) {
+	req := &push.PushRequest{}
+	if err := req.Unmarshal(b); err != nil {
+		return nil, fmt.Errorf("unable to unmarshal protobuf: %w", err)
+	}
+
+	return req, nil
+}
+
+func (p *processor) unmarshalLokiPushJSON(b []byte) (*push.PushRequest, error) {
+	req, err := decodeLokiPushJSON(b)
+	if err != nil {
+		return nil, fmt.Errorf("unable to unmarshal json: %w", err)
+	}
+
+	return req, nil
 }

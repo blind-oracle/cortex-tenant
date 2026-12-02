@@ -2,14 +2,11 @@ package main
 
 import (
 	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/google/uuid"
-	me "github.com/hashicorp/go-multierror"
-	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/prompb"
@@ -51,135 +48,96 @@ var (
 		Name:      "timeseries_requests",
 		Help:      "The total number of tenant-specific timeseries writes.",
 	}, []string{"tenant"})
+
+	timeseriesRequestMetrics = requestMetrics{
+		requests: metricTimeseriesRequests,
+		errors:   metricTimeseriesRequestErrors,
+		duration: metricTimeseriesRequestDurationMilliseconds,
+	}
 )
 
 func (p *processor) handleMetrics(ctx *fh.RequestCtx) {
-	metricTimeseriesBatchesReceivedBytes.Observe(float64(ctx.Request.Header.ContentLength()))
+	metricTimeseriesBatchesReceivedBytes.Observe(float64(len(ctx.Request.Body())))
 	metricTimeseriesBatchesReceived.Inc()
+
 	wrReqIn, err := p.unmarshalPromWrite(ctx.Request.Body())
 	if err != nil {
-		ctx.Error(err.Error(), fh.StatusBadRequest)
+		ctx.Error(err.Error(), bodyErrorStatus(err))
 		return
 	}
 
-	tenantPrefix := p.cfg.Tenant.Prefix
-
-	if p.cfg.Tenant.PrefixPreferSource {
-		sourceTenantPrefix := string(ctx.Request.Header.Peek(p.cfg.Tenant.Header))
-		if sourceTenantPrefix != "" {
-			tenantPrefix = sourceTenantPrefix + "-"
-		}
-	}
-
+	tenantPrefix := p.tenantPrefix(ctx)
 	clientIP := ctx.RemoteAddr()
 	reqID, _ := uuid.NewRandom()
 
 	if len(wrReqIn.Timeseries) == 0 {
-		// If there's metadata - just accept the request and drop it
-		if len(wrReqIn.Metadata) > 0 {
-			if p.cfg.Metadata && p.cfg.Tenant.Default != "" {
-				r := p.send(p.cfg.Target, clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, wrReqIn.Marshal)
-				if r.err != nil {
-					ctx.Error(r.err.Error(), fh.StatusInternalServerError)
-					p.Errorf("src=%s req_id=%s: unable to proxy metadata: %s", clientIP, reqID, r.err)
-					return
-				}
-				ctx.SetStatusCode(r.code)
-				ctx.SetBody(r.body)
-			}
-
+		if len(wrReqIn.Metadata) == 0 {
+			ctx.Error("No timeseries found in the request", fh.StatusBadRequest)
 			return
 		}
 
-		ctx.Error("No timeseries found in the request", fh.StatusBadRequest)
+		// Metadata can't be divided into tenants: send it to the default tenant, if any, or drop it
+		if !p.cfg.Metadata || p.cfg.Tenant.Default == "" {
+			return
+		}
+
+		tenant := tenantPrefix + p.cfg.Tenant.Default
+		if err := validateTenantID(tenant); err != nil {
+			ctx.Error(err.Error(), fh.StatusBadRequest)
+			return
+		}
+
+		r := p.send(p.cfg.Target, clientIP, reqID, tenant, func() ([]byte, error) {
+			return p.marshalPromWrite(wrReqIn)
+		})
+
+		p.respond(ctx, clientIP, reqID, []result{r}, timeseriesRequestMetrics)
 		return
 	}
 
-	m, err := p.createWriteRequests(wrReqIn)
+	m, err := p.createWriteRequests(wrReqIn, tenantPrefix)
 	if err != nil {
 		ctx.Error(err.Error(), fh.StatusBadRequest)
 		return
 	}
 
-	metricTenant := ""
-	var errs *me.Error
-	results := p.dispatch(p.cfg.Target, clientIP, reqID, tenantPrefix, m)
-
-	code, body := 0, []byte("Ok")
-
-	// Return 204 regardless of errors if AcceptAll is enabled
-	if p.cfg.Tenant.AcceptAll {
-		code, body = 204, nil
-		goto out
-	}
-
-	for _, r := range results {
-		if p.cfg.MetricsIncludeTenant {
-			metricTenant = r.tenant
-		}
-
-		metricTimeseriesRequests.WithLabelValues(metricTenant).Inc()
-
-		if r.err != nil {
-			metricTimeseriesRequestErrors.WithLabelValues(metricTenant).Inc()
-			errs = me.Append(errs, r.err)
-			p.Errorf("src=%s %s", clientIP, r.err)
-			continue
-		}
-
-		if r.code < 200 || r.code >= 300 {
-			if p.cfg.LogResponseErrors {
-				p.Errorf("src=%s req_id=%s HTTP code %d (%s)", clientIP, reqID, r.code, string(r.body))
-			}
-		}
-
-		if r.code > code {
-			code, body = r.code, r.body
-		}
-
-		metricTimeseriesRequestDurationMilliseconds.WithLabelValues(strconv.Itoa(r.code), metricTenant).Observe(r.duration)
-	}
-
-	if errs.ErrorOrNil() != nil {
-		ctx.Error(errs.Error(), fh.StatusInternalServerError)
-		return
-	}
-
-out:
-	// Pass back max status code from upstream response
-	ctx.SetBody(body)
-	ctx.SetStatusCode(code)
+	results := p.dispatch(p.cfg.Target, clientIP, reqID, m)
+	p.respond(ctx, clientIP, reqID, results, timeseriesRequestMetrics)
 }
 
-func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[string]func() ([]byte, error), error) {
-	// Create per-tenant write requests
+// createWriteRequests groups the timeseries by tenant. The returned map is keyed by
+// the final tenant ID (with the prefix), which is validated.
+func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest, tenantPrefix string) (map[string]func() ([]byte, error), error) {
 	m := map[string]*prompb.WriteRequest{}
 
-	for _, ts := range wrReqIn.Timeseries {
+	for i := range wrReqIn.Timeseries {
+		ts := wrReqIn.Timeseries[i]
+
 		tenant, err := p.processTimeseries(&ts)
 		if err != nil {
 			return nil, err
 		}
 
-		if p.cfg.MetricsIncludeTenant {
-			metricTimeseriesReceived.WithLabelValues(tenant).Inc()
-		} else {
-			metricTimeseriesReceived.WithLabelValues("").Inc()
-		}
+		tenantID := tenantPrefix + tenant
 
-		wrReqOut, ok := m[tenant]
+		wrReqOut, ok := m[tenantID]
 		if !ok {
+			if err := validateTenantID(tenantID); err != nil {
+				return nil, err
+			}
+
 			wrReqOut = &prompb.WriteRequest{}
-			m[tenant] = wrReqOut
+			m[tenantID] = wrReqOut
 		}
 
 		wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+		metricTimeseriesReceived.WithLabelValues(p.metricTenant(tenant)).Inc()
 	}
 
-	// Marshal results
+	// Marshal lazily so that errors are collected per tenant in send/dispatch
 	resM := make(map[string]func() ([]byte, error), len(m))
-	for tenant, wrReqOut := range m {
-		resM[tenant] = func() ([]byte, error) { // func so err results can be collected in send/dispatch per tenant
+	for tenantID, wrReqOut := range m {
+		resM[tenantID] = func() ([]byte, error) {
 			return p.marshalPromWrite(wrReqOut)
 		}
 	}
@@ -188,49 +146,37 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 }
 
 func (p *processor) unmarshalPromWrite(b []byte) (*prompb.WriteRequest, error) {
-	decoded, err := snappy.Decode(nil, b)
+	decoded, err := p.decodeSnappy(b)
 	if err != nil {
-		return nil, errors.Wrap(err, "Unable to unpack Snappy")
+		return nil, err
 	}
 
 	req := &prompb.WriteRequest{}
-	if err = proto.Unmarshal(decoded, req); err != nil {
-		return nil, errors.Wrap(err, "Unable to unmarshal protobuf")
+	if err = req.Unmarshal(decoded); err != nil {
+		return nil, fmt.Errorf("unable to unmarshal protobuf: %w", err)
 	}
 
 	return req, nil
 }
 
-func (p *processor) marshalPromWrite(wr *prompb.WriteRequest) (bufOut []byte, err error) {
-	b := make([]byte, wr.Size())
-
-	// Marshal to Protobuf
-	if _, err = wr.MarshalTo(b); err != nil {
-		return
+func (p *processor) marshalPromWrite(wr *prompb.WriteRequest) ([]byte, error) {
+	b, err := wr.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("unable to marshal protobuf: %w", err)
 	}
 
-	// Compress with Snappy
 	return snappy.Encode(nil, b), nil
 }
 
-func removeOrdered(slice []prompb.Label, s int) []prompb.Label {
-	return append(slice[:s], slice[s+1:]...)
-}
+// processTimeseries returns the tenant of the timeseries and removes the tenant label if configured.
+// The first label from the configured label list that is present wins.
+//
+// When removing the label, the labels slice is modified in place, so it must not be shared
+// with anything that is used afterwards.
+func (p *processor) processTimeseries(ts *prompb.TimeSeries) (string, error) {
+	tenant, idx := findTenantPromLabels(p.cfg.Tenant.LabelList, ts.Labels)
 
-func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err error) {
-	idx := 0
-
-outer:
-	for i, l := range ts.Labels {
-		for _, configuredLabel := range p.cfg.Tenant.LabelList {
-			if l.Name == configuredLabel {
-				tenant, idx = l.Value, i
-				break outer // LabelList is reversed so last entry from config is still preferred
-			}
-		}
-	}
-
-	if tenant == "" {
+	if idx < 0 {
 		if p.cfg.Tenant.Default == "" {
 			return "", fmt.Errorf("label(s): {'%s'} not found", strings.Join(p.cfg.Tenant.LabelList, "','"))
 		}
@@ -242,8 +188,8 @@ outer:
 		// Order is important. See:
 		// https://github.com/thanos-io/thanos/issues/6452
 		// https://github.com/prometheus/prometheus/issues/11505
-		ts.Labels = removeOrdered(ts.Labels, idx)
+		ts.Labels = slices.Delete(ts.Labels, idx, idx+1)
 	}
 
-	return
+	return tenant, nil
 }

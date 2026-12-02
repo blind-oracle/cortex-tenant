@@ -173,6 +173,24 @@
           "description": "Where to send the modified requests (Cortex)",
           "format": "uri"
         },
+        "target_loki": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "title": "Loki Target URL",
+          "description": "Where to send the modified requests (Loki). Leave empty if not used"
+        },
+        "listen_metrics_address": {
+          "type": "string",
+          "title": "Listen Metrics Address",
+          "description": "Address where metrics are available. Must match serviceMonitor.targetPort"
+        },
+        "metrics_include_tenant": {
+          "type": "boolean",
+          "title": "Metrics Include Tenant",
+          "description": "If true, then a label with the tenant's name will be added to the metrics"
+        },
         "enable_ipv6": {
           "type": "boolean",
           "title": "Enable IPv6",
@@ -193,19 +211,19 @@
           "type": "string",
           "title": "Timeout",
           "description": "HTTP request timeout",
-          "pattern": "^[0-9]+[smhd]$"
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         },
         "idle_timeout": {
           "type": "string",
           "title": "Idle_Timeout",
           "description": "HTTP request idle timeout",
-          "pattern": "^[0-9]+[smhd]$"
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         },
         "timeout_shutdown": {
           "type": "string",
           "title": "Shutdown timeout",
           "description": "Timeout to wait on shutdown to allow load balancers detect that we're going away",
-          "pattern": "^[0-9]+[smhd]$"
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         },
         "concurrency": {
           "type": "integer",
@@ -227,13 +245,22 @@
           "type": "string",
           "title": "Max Connection Duration",
           "description": "Maximum duration to keep outgoing connections alive (to Cortex/Mimir)",
-          "pattern": "^[0-9]+[smhd]$"
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         },
         "max_conns_per_host": {
           "type": "integer",
           "title": "Max Connection per host",
           "description": "Maximum number of outgoing concurrent connections to Cortex / Mimir",
           "default": 64
+        },
+        "max_decompressed_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "title": "Max Decompressed Size",
+          "description": "Maximum size of a request body after decompression, in bytes. Empty for the default of 100MiB",
+          "minimum": 0
         },
         "ca_bundle_file": {
           "type": [
