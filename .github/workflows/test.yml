@@ -33,6 +33,11 @@ jobs:
       run: |
         go test -race -covermode atomic -coverprofile=cortex-tenant.coverprofile ./...
 
+    # Memory usage tests are skipped with the race detector, which inflates allocations
+    - name: Run Unit tests without the race detector
+      run: |
+        go test -count=1 ./...
+
     - name: Check for known vulnerabilities
       run: |
         go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

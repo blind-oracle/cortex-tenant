@@ -18,13 +18,53 @@ import (
 //
 // See https://grafana.com/docs/loki/latest/reference/loki-http-api/#ingest-logs
 type lokiJSONPushRequest struct {
-	Streams []*lokiJSONStream `json:"streams"`
+	Streams lokiJSONStreams `json:"streams"`
 }
 
 type lokiJSONStream struct {
 	// Pointers to tell null values apart, which json.Unmarshal decodes as empty strings
 	Stream map[string]*string `json:"stream"`
 	Values lokiJSONEntries    `json:"values"`
+}
+
+// lokiJSONStreams decodes the streams one at a time and only keeps those with entries,
+// so null or empty streams take no memory.
+type lokiJSONStreams []push.Stream
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (ss *lokiJSONStreams) UnmarshalJSON(b []byte) error {
+	// Reused for every stream, reset before decoding: decoding into it merges into its map
+	var s lokiJSONStream
+
+	return decodeJSONArray(b, "streams", func(dec *json.Decoder, i int) error {
+		// A null stream is decoded as an empty one, and dropped
+		s = lokiJSONStream{}
+		if err := dec.Decode(&s); err != nil {
+			return fmt.Errorf("stream %d: %w", i, err)
+		}
+
+		for name, value := range s.Stream {
+			if value == nil {
+				return fmt.Errorf("stream %d: value of label %q must be a string", i, name)
+			}
+		}
+
+		if len(s.Values) == 0 {
+			return nil
+		}
+
+		lbls := make(map[string]string, len(s.Stream))
+		for name, value := range s.Stream {
+			lbls[name] = *value
+		}
+
+		*ss = append(*ss, push.Stream{
+			Labels:  lokiLabelsString(lbls),
+			Entries: s.Values,
+		})
+
+		return nil
+	})
 }
 
 // lokiJSONEntries decodes the values of a stream one at a time. Unlike decoding
@@ -34,6 +74,31 @@ type lokiJSONEntries []push.Entry
 
 // UnmarshalJSON implements json.Unmarshaler.
 func (es *lokiJSONEntries) UnmarshalJSON(b []byte) error {
+	// Reused for every value: the decoded entries don't keep references to it
+	var raw json.RawMessage
+
+	return decodeJSONArray(b, "values", func(dec *json.Decoder, i int) error {
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+
+		if isJSONNull(raw) {
+			return nil
+		}
+
+		e, err := decodeLokiJSONEntry(raw)
+		if err != nil {
+			return fmt.Errorf("entry %d: %w", i, err)
+		}
+
+		*es = append(*es, e)
+		return nil
+	})
+}
+
+// decodeJSONArray calls fn for each element of a JSON array, which must decode it from dec.
+// The elements are decoded one at a time, as they come. A null array has no elements.
+func decodeJSONArray(b []byte, name string, fn func(dec *json.Decoder, i int) error) error {
 	if isJSONNull(b) {
 		return nil
 	}
@@ -46,27 +111,13 @@ func (es *lokiJSONEntries) UnmarshalJSON(b []byte) error {
 	}
 
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
-		return errors.New("values must be an array")
+		return fmt.Errorf("%s must be an array", name)
 	}
 
-	// Reused for every value: the decoded entries don't keep references to it
-	var raw json.RawMessage
-
 	for i := 0; dec.More(); i++ {
-		if err := dec.Decode(&raw); err != nil {
+		if err := fn(dec, i); err != nil {
 			return err
 		}
-
-		if isJSONNull(raw) {
-			continue
-		}
-
-		e, err := decodeLokiJSONEntry(raw)
-		if err != nil {
-			return fmt.Errorf("entry %d: %w", i, err)
-		}
-
-		*es = append(*es, e)
 	}
 
 	// Consume the closing ']'
@@ -84,45 +135,30 @@ func decodeLokiPushJSON(b []byte) (*push.PushRequest, error) {
 		return nil, err
 	}
 
-	// Not preallocated: the number of streams in the body says little about the useful ones
-	out := &push.PushRequest{}
-
-	for i, s := range in.Streams {
-		if s == nil {
-			continue
-		}
-
-		lbls := make(map[string]string, len(s.Stream))
-		for name, value := range s.Stream {
-			if value == nil {
-				return nil, fmt.Errorf("stream %d: value of label %q must be a string", i, name)
-			}
-
-			lbls[name] = *value
-		}
-
-		if len(s.Values) == 0 {
-			continue
-		}
-
-		out.Streams = append(out.Streams, push.Stream{
-			Labels:  lokiLabelsString(lbls),
-			Entries: s.Values,
-		})
-	}
-
-	return out, nil
+	return &push.PushRequest{Streams: in.Streams}, nil
 }
 
 // decodeLokiJSONEntry decodes a ["<unix ns>", "<line>", {structured metadata}] entry.
+// The elements are decoded into fixed slots, so an entry with too many elements
+// is rejected at the 4th one, without decoding the others.
 func decodeLokiJSONEntry(raw json.RawMessage) (e push.Entry, err error) {
-	var parts []json.RawMessage
-	if err = json.Unmarshal(raw, &parts); err != nil {
-		return e, fmt.Errorf("entry must be an array: %w", err)
+	var parts [3]json.RawMessage
+	n := 0
+
+	err = decodeJSONArray(raw, "entry", func(dec *json.Decoder, i int) error {
+		if i == len(parts) {
+			return errors.New("entry must have 2 or 3 elements, got more")
+		}
+
+		n++
+		return dec.Decode(&parts[i])
+	})
+	if err != nil {
+		return e, err
 	}
 
-	if len(parts) < 2 || len(parts) > 3 {
-		return e, fmt.Errorf("entry must have 2 or 3 elements, got %d", len(parts))
+	if n < 2 {
+		return e, fmt.Errorf("entry must have 2 or 3 elements, got %d", n)
 	}
 
 	var ts string
@@ -141,7 +177,7 @@ func decodeLokiJSONEntry(raw json.RawMessage) (e push.Entry, err error) {
 		return e, fmt.Errorf("log line must be a string: %w", err)
 	}
 
-	if len(parts) == 3 {
+	if n == 3 {
 		if e.StructuredMetadata, err = decodeStringObject(parts[2]); err != nil {
 			return e, fmt.Errorf("invalid structured metadata: %w", err)
 		}

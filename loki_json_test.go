@@ -91,25 +91,52 @@ func Test_decodeLokiPushJSON_errors(t *testing.T) {
 	}
 }
 
-// Tests that null values in a stream don't take memory: each used to reserve a whole log entry
-func Test_decodeLokiPushJSON_nullValuesMemory(t *testing.T) {
-	body := []byte(`{"streams": [{"stream": {"a": "b"}, "values": [` + strings.Repeat("null,", 1_000_000) + `["1", "x"]]}]}`)
+// Tests that bodies made to take a lot of memory when decoded don't: null values used to
+// reserve a log entry each, and all the streams or the elements of an entry were decoded
+// before they were checked. What remains is the decoder buffering a stream or an entry.
+func Test_decodeLokiPushJSON_memory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector inflates allocations")
+	}
 
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
+	const n = 1_000_000
 
-	req, err := decodeLokiPushJSON(body)
+	for name, tc := range map[string]struct {
+		body     string
+		wantErr  bool
+		maxRatio float64 // allocated / body size, it used to be 9x to 45x
+	}{
+		"null values":   {body: `{"streams": [{"stream": {"a": "b"}, "values": [` + strings.Repeat("null,", n) + `["1", "x"]]}]}`, maxRatio: 5},
+		"null streams":  {body: `{"streams": [` + strings.Repeat("null,", n) + `{"values": [["1", "x"]]}]}`, maxRatio: 5},
+		"empty streams": {body: `{"streams": [` + strings.Repeat("{},", n) + `{"values": [["1", "x"]]}]}`, maxRatio: 5},
+		"entry with too many elements": {
+			body:     `{"streams": [{"values": [["1", "x", {}` + strings.Repeat(",null", n) + `]]}]}`,
+			wantErr:  true,
+			maxRatio: 12,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(tc.body)
 
-	runtime.ReadMemStats(&after)
-	require.NoError(t, err)
-	require.Len(t, req.Streams[0].Entries, 1)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
 
-	// Decoding into []json.RawMessage with a preallocated entry per value took ~45x the body.
-	// Now it's close to nothing, but the race detector inflates allocations to ~16x.
-	allocated := after.TotalAlloc - before.TotalAlloc
-	t.Logf("allocated %d MB for a %d MB body", allocated>>20, len(body)>>20)
-	assert.Less(t, allocated, uint64(30*len(body)))
+			req, err := decodeLokiPushJSON(body)
+
+			runtime.ReadMemStats(&after)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, req.Streams, 1)
+				require.Len(t, req.Streams[0].Entries, 1)
+			}
+
+			ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body))
+			assert.Less(t, ratio, tc.maxRatio, "allocated %.1fx the body", ratio)
+		})
+	}
 }
 
 func Test_lokiLabelsString(t *testing.T) {
