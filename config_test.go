@@ -219,6 +219,7 @@ func Test_configLoad_targetErrorRedacted(t *testing.T) {
 		"http://user:secret@[::1/push",      // parse error
 		"http://user:secret@cortex:port/x",  // parse error
 		"https://user:secret@:443/api/push", // no host
+		"user:secret@cortex/push",           // no scheme, parsed as an opaque URL
 	} {
 		t.Setenv("CT_TARGET", target)
 
@@ -248,6 +249,12 @@ func Test_config_redacted(t *testing.T) {
 	assert.Contains(t, r.Target, "user")
 	assert.Equal(t, "https://user:urlsecret@cortex/push", cfg.Target)
 	assert.Equal(t, "https://loki/loki/api/v1/push", r.TargetLoki)
+
+	// And so are query values, e.g. tokens
+	cfg.Target = "https://cortex/push?token=urlsecret&x=1"
+	r = cfg.redacted()
+	assert.NotContains(t, r.Target, "urlsecret")
+	assert.Contains(t, r.Target, "token=")
 
 	// An empty password stays empty
 	cfg = loadTestConfig(t, baseTestConfig)
