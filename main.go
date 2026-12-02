@@ -24,6 +24,7 @@ var (
 
 const (
 	auxReadHeaderTimeout = 10 * time.Second
+	auxReadTimeout       = 10 * time.Second
 	auxIdleTimeout       = 60 * time.Second
 )
 
@@ -48,12 +49,15 @@ func newPprofMux() *http.ServeMux {
 }
 
 // newAuxServer returns an HTTP server for the metrics and profiling listeners.
+// ReadTimeout also bounds reading a request body, which ReadHeaderTimeout and IdleTimeout
+// don't: a client could otherwise send a Content-Length and never send the body.
 // No WriteTimeout is set because CPU profiles take 30s by default.
 func newAuxServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: auxReadHeaderTimeout,
+		ReadTimeout:       auxReadTimeout,
 		IdleTimeout:       auxIdleTimeout,
 	}
 }

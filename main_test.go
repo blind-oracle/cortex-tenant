@@ -52,6 +52,8 @@ func Test_newAuxServer(t *testing.T) {
 
 	assert.Equal(t, "127.0.0.1:0", srv.Addr)
 	assert.Equal(t, auxReadHeaderTimeout, srv.ReadHeaderTimeout)
+	assert.Equal(t, auxReadTimeout, srv.ReadTimeout)
+	assert.Zero(t, srv.WriteTimeout, "CPU profiles take 30s")
 	assert.Equal(t, auxIdleTimeout, srv.IdleTimeout)
 }
 
