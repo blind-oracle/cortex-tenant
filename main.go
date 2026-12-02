@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -64,25 +66,31 @@ func serveAux(name string, srv *http.Server) {
 	}()
 }
 
-// plaintextAuthTargets returns the targets that would receive egress basic auth credentials without TLS.
+// plaintextAuthTargets returns the targets that would receive the egress basic auth credentials
+// in plain text over the network. Plain HTTP to a loopback address doesn't leave the host.
 func plaintextAuthTargets(cfg *config) (targets []string) {
 	if cfg.Auth.Egress.Username == "" {
 		return nil
 	}
 
-	check := []string{cfg.Target}
-	// Only check the Loki target if it was configured, the default one is unused without Loki
-	if cfg.TargetLoki != defaultTargetLoki {
-		check = append(check, cfg.TargetLoki)
-	}
-
-	for _, t := range check {
-		if !strings.HasPrefix(strings.ToLower(t), "https://") {
+	for _, t := range []string{cfg.Target, cfg.TargetLoki} {
+		u, err := url.Parse(t)
+		if err != nil || u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
 			targets = append(targets, t)
 		}
 	}
 
 	return targets
+}
+
+// isLoopbackHost reports whether the host is localhost or a loopback IP address.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func main() {

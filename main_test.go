@@ -59,9 +59,18 @@ func Test_plaintextAuthTargets(t *testing.T) {
 	cfg := loadTestConfig(t, "target: http://cortex\n")
 	assert.Empty(t, plaintextAuthTargets(cfg), "no auth configured")
 
-	cfg = loadTestConfig(t, "target: http://cortex\nauth:\n  egress:\n    username: u\n    password: p\n")
-	assert.Equal(t, []string{"http://cortex"}, plaintextAuthTargets(cfg), "the default Loki target is ignored")
+	const auth = "auth:\n  egress:\n    username: u\n    password: p\n"
 
-	cfg = loadTestConfig(t, "target: HTTPS://cortex\ntarget_loki: http://loki:3100\nauth:\n  egress:\n    username: u\n    password: p\n")
-	assert.Equal(t, []string{"http://loki:3100"}, plaintextAuthTargets(cfg))
+	for targets, want := range map[string][]string{
+		// The default Loki target is plain HTTP, but to the loopback interface
+		"target: http://cortex\n":                                         {"http://cortex"},
+		"target: HTTPS://cortex\ntarget_loki: http://loki:3100\n":         {"http://loki:3100"},
+		"target: https://cortex\ntarget_loki: https://loki\n":             nil,
+		"target: http://localhost:9091/push\n":                            nil,
+		"target: http://127.0.0.2:9091/push\n":                            nil,
+		"target: http://[::1]:9091/push\ntarget_loki: http://10.0.0.1/\n": {"http://10.0.0.1/"},
+	} {
+		cfg := loadTestConfig(t, targets+auth)
+		assert.Equal(t, want, plaintextAuthTargets(cfg), targets)
+	}
 }
